@@ -1,7 +1,7 @@
 use crate::converter::{
     LocalConversion, StagedMinerUPart, convert_locally, copy_markdown, default_engine, is_enabled,
-    is_markdown, is_pdf, is_supported, output_path, remove_generated_output, write_artifact,
-    write_multipart_artifact, write_staged_mineru_artifact,
+    is_markdown, is_pdf, is_supported, output_path, remove_generated_output, sha256_file,
+    write_artifact, write_multipart_artifact, write_staged_mineru_artifact,
 };
 use crate::mineru::MinerUClient;
 use crate::models::{
@@ -10,15 +10,12 @@ use crate::models::{
 };
 use crate::pdf_split::{PdfPlan, plan_pdf_with_control, recreate_physical_part_with_control};
 use crate::state::{AppState, ProfileCancelled, ProfileRuntimeControl, is_profile_cancelled};
+use crate::storage::OUTPUT_ALREADY_EXISTS;
 use crate::tag_runtime::TagRuntimeMessage;
 use anyhow::{Context, Result};
 use notify::event::ModifyKind;
 use notify::{Event, EventKind, RecursiveMode, Watcher};
-use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
-use std::fmt::Write as _;
-use std::fs::File;
-use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, UNIX_EPOCH};
@@ -27,9 +24,11 @@ use walkdir::WalkDir;
 
 #[cfg(test)]
 mod monitoring_tests;
+mod source_events;
 
 #[derive(Debug)]
 pub enum RuntimeMessage {
+    FilesystemEvent(Event),
     Reload,
     PriorityFile {
         profile_id: String,
@@ -37,6 +36,9 @@ pub enum RuntimeMessage {
         reply: tokio::sync::oneshot::Sender<Result<(), String>>,
     },
     ProcessQueued,
+    RecoverInterrupted {
+        profile_id: String,
+    },
     Path {
         path: PathBuf,
         force: bool,
@@ -73,9 +75,16 @@ impl ScheduleRequest {
 struct ActivePaths {
     running: HashSet<PathBuf>,
     pending: HashMap<PathBuf, ScheduleRequest>,
+    directory_renames: Vec<(PathBuf, PathBuf)>,
 }
 
 impl ActivePaths {
+    fn is_relocating(&self, path: &Path) -> bool {
+        self.directory_renames
+            .iter()
+            .any(|(from, to)| path.starts_with(from) || path.starts_with(to))
+    }
+
     fn try_start(&mut self, path: &Path, request: ScheduleRequest) -> bool {
         if self.running.insert(path.to_path_buf()) {
             return true;
@@ -119,28 +128,25 @@ async fn run(
     mut receiver: mpsc::UnboundedReceiver<RuntimeMessage>,
 ) -> Result<()> {
     let event_sender = sender.clone();
-    let mut watcher =
-        notify::recommended_watcher(move |result: notify::Result<Event>| match result {
+    let mut watcher = notify::recommended_watcher(
+        move |result: notify::Result<Event>| match result {
             Ok(event) => {
-                let should_reconcile = matches!(
-                    event.kind,
-                    EventKind::Remove(_) | EventKind::Modify(ModifyKind::Name(_))
-                );
-                for path in event.paths {
-                    let _ = event_sender.send(RuntimeMessage::Path { path, force: false });
+                if matches!(event.kind, EventKind::Modify(ModifyKind::Name(_))) {
+                    tracing::info!(kind = ?event.kind, paths = ?event.paths, tracker = ?event.tracker(), "source rename event");
+                } else {
+                    tracing::debug!(kind = ?event.kind, paths = ?event.paths, "source filesystem event");
                 }
-                if should_reconcile {
-                    let _ = event_sender.send(RuntimeMessage::Reconcile);
-                }
+                let _ = event_sender.send(RuntimeMessage::FilesystemEvent(event));
             }
             Err(error) => tracing::error!(error = %error, "folder watcher error"),
-        })?;
+        },
+    )?;
     let mineru = MinerUClient::new()?;
     let active = Arc::new(Mutex::new(ActivePaths::default()));
     let semaphore = Arc::new(Semaphore::new(2));
     let mut watched_roots = Vec::new();
     reload_watches(&state, &mut watcher, &mut watched_roots).await?;
-    if let Err(error) = resume_interrupted(&state, &mineru, &active, &semaphore).await {
+    if let Err(error) = resume_interrupted(&state, &mineru, &active, &semaphore, None).await {
         tracing::error!(error = %format!("{error:#}"), "task resume failed");
     }
     if !state.is_paused()
@@ -158,14 +164,19 @@ async fn run(
     let mut mineru_retry_interval = tokio::time::interval(Duration::from_secs(5 * 60));
     mineru_retry_interval.tick().await;
     let mut priority_interval = tokio::time::interval(Duration::from_secs(1));
+    let mut event_interval = tokio::time::interval(Duration::from_millis(250));
+    let mut events = source_events::SourceEvents::default();
     loop {
         tokio::select! {
             Some(message) = receiver.recv() => {
                 match message {
+                    RuntimeMessage::FilesystemEvent(event) => events.push(event),
                     RuntimeMessage::PriorityFile { profile_id, relative_path, reply } => {
                         let result = queue_priority_file(&state, &active, &profile_id, &relative_path).await;
                         let _ = reply.send(result.map_err(|error| format!("{error:#}")));
-                        if let Err(error) = pump_priority_files(&state, &mineru, &active, &semaphore).await {
+                        if !events.has_rename_events()
+                            && let Err(error) = pump_priority_files(&state, &mineru, &active, &semaphore).await
+                        {
                             tracing::error!(error = %format!("{error:#}"), "priority conversion failed");
                         }
                     }
@@ -185,6 +196,11 @@ async fn run(
                             && let Err(error) = retry_waiting_mineru(&state, &mineru, &active, &semaphore).await
                         {
                             tracing::error!(error = %format!("{error:#}"), "waiting MinerU retry failed");
+                        }
+                    }
+                    RuntimeMessage::RecoverInterrupted { profile_id } => {
+                        if let Err(error) = resume_interrupted(&state, &mineru, &active, &semaphore, Some(&profile_id)).await {
+                            tracing::error!(%profile_id, error = %format!("{error:#}"), "profile task recovery failed");
                         }
                     }
                     RuntimeMessage::Path { path, force } => {
@@ -217,6 +233,10 @@ async fn run(
                         }
                     }
                     RuntimeMessage::Reconcile => {
+                        if !events.is_empty() {
+                            events.request_reconcile();
+                            continue;
+                        }
                         if !state.is_monitoring_paused()
                             && let Err(error) = reconcile_missing_sources(&state, &active).await
                         {
@@ -228,12 +248,27 @@ async fn run(
                     }
                 }
             }
+            _ = event_interval.tick() => {
+                if let Err(error) = source_events::process_events(
+                    &state, &mineru, &active, &semaphore, &mut events,
+                ).await {
+                    tracing::error!(error = %format!("{error:#}"), "source event synchronization failed");
+                }
+            }
             _ = priority_interval.tick() => {
-                if let Err(error) = pump_priority_files(&state, &mineru, &active, &semaphore).await {
+                if !events.has_rename_events()
+                    && let Err(error) = pump_priority_files(&state, &mineru, &active, &semaphore).await
+                {
                     tracing::error!(error = %format!("{error:#}"), "priority conversion failed");
                 }
             }
             _ = interval.tick() => {
+                // Do not delete old task rows while a split rename event is
+                // still waiting for its destination event.
+                if !events.is_empty() {
+                    events.request_reconcile();
+                    continue;
+                }
                 if let Err(error) = reload_watches(&state, &mut watcher, &mut watched_roots).await {
                     tracing::error!(error = %format!("{error:#}"), "scheduled watcher reload failed");
                 }
@@ -268,12 +303,22 @@ async fn queue_priority_file(
 ) -> Result<()> {
     let settings = state.settings.read().await.clone();
     let (profile, source) = crate::file_actions::source_file(&settings, profile_id, relative)?;
+    if active.lock().await.is_relocating(&source) {
+        anyhow::bail!("文件夹正在同步重命名，请稍后重试");
+    }
     let control = state
-        .profile_control(&profile.id)
+        .profile_control_for(&profile)
+        .await
         .context(ProfileCancelled)?;
     let _operation_permit = control.write_permit().await?;
     let existing = state.storage.find_by_source(&source.to_string_lossy())?;
     let output = output_path(&profile, &source)?;
+    if existing
+        .as_ref()
+        .is_none_or(|task| task.output_path.is_none())
+    {
+        ensure_new_output_available(&output)?;
+    }
     if state
         .storage
         .find_tag_job_by_path(&output)?
@@ -312,7 +357,7 @@ async fn queue_priority_file(
         }
     }
     let task = match existing {
-        Some(task) if task.status != JobStatus::Completed => task,
+        Some(task) if task.status != JobStatus::Completed && task.output_path.is_some() => task,
         _ => {
             let metadata = std::fs::metadata(&source)?;
             let queued = state
@@ -361,6 +406,9 @@ async fn pump_priority_files(
             continue;
         };
         let source = PathBuf::from(&task.source_path);
+        if active.lock().await.is_relocating(&source) {
+            return Ok(());
+        }
         let settings = state.settings.read().await.clone();
         let valid = settings
             .profiles
@@ -496,13 +544,14 @@ async fn scan_all(
         .collect();
     let enabled_extensions = settings.enabled_extensions;
     for profile in profiles {
-        let Some(control) = state.profile_control(&profile.id) else {
+        let Some(control) = state.profile_control_for(&profile).await else {
             continue;
         };
         let Ok(write_permit) = control.write_permit().await else {
             continue;
         };
         let extensions = enabled_extensions.clone();
+        let excluded = relocating_directories(active).await;
         let profile_for_scan = profile.clone();
         let discovered = tokio::task::spawn_blocking(move || {
             let _write_permit = write_permit;
@@ -510,6 +559,7 @@ async fn scan_all(
                 &profile_for_scan,
                 Path::new(&profile_for_scan.input_dir),
                 &extensions,
+                &excluded,
             )
         })
         .await
@@ -555,6 +605,9 @@ async fn handle_path(
     }
     if metadata.is_dir() {
         let path = dunce::canonicalize(path)?;
+        if active.lock().await.is_relocating(&path) {
+            return Ok(());
+        }
         let settings = state.settings.read().await.clone();
         if settings.monitoring_paused {
             return Ok(());
@@ -562,7 +615,7 @@ async fn handle_path(
         let Some(profile) = matching_profile(&settings.profiles, &path) else {
             return Ok(());
         };
-        let Some(control) = state.profile_control(&profile.id) else {
+        let Some(control) = state.profile_control_for(&profile).await else {
             return Ok(());
         };
         let Ok(write_permit) = control.write_permit().await else {
@@ -570,10 +623,11 @@ async fn handle_path(
         };
         let profile_for_scan = profile.clone();
         let enabled_extensions = settings.enabled_extensions;
+        let excluded = relocating_directories(active).await;
         let root = path.clone();
         let paths = tokio::task::spawn_blocking(move || {
             let _write_permit = write_permit;
-            scan_profile_tree(&profile_for_scan, &root, &enabled_extensions)
+            scan_profile_tree(&profile_for_scan, &root, &enabled_extensions, &excluded)
         })
         .await??;
         for source in paths {
@@ -585,10 +639,21 @@ async fn handle_path(
     Ok(())
 }
 
+async fn relocating_directories(active: &SharedActivePaths) -> Vec<PathBuf> {
+    active
+        .lock()
+        .await
+        .directory_renames
+        .iter()
+        .flat_map(|(from, to)| [from.clone(), to.clone()])
+        .collect()
+}
+
 fn scan_profile_tree(
     profile: &WatchProfile,
     root: &Path,
     enabled_extensions: &[String],
+    excluded: &[PathBuf],
 ) -> Result<Vec<PathBuf>> {
     let metadata = std::fs::symlink_metadata(root)
         .with_context(|| format!("无法读取监控目录：{}", root.display()))?;
@@ -602,7 +667,11 @@ fn scan_profile_tree(
     }
 
     let mut files = Vec::new();
-    for entry in WalkDir::new(&root).follow_links(false) {
+    for entry in WalkDir::new(&root)
+        .follow_links(false)
+        .into_iter()
+        .filter_entry(|entry| !excluded.iter().any(|path| entry.path().starts_with(path)))
+    {
         let entry = entry?;
         if entry.file_type().is_dir() {
             mirror_source_directory(profile, entry.path())?;
@@ -640,6 +709,14 @@ async fn run_if_profile_active<T>(
     operation()
 }
 
+fn ensure_new_output_available(output: &Path) -> Result<()> {
+    match std::fs::symlink_metadata(output) {
+        Ok(_) => anyhow::bail!(OUTPUT_ALREADY_EXISTS),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error).context("无法检查目标 Markdown"),
+    }
+}
+
 async fn schedule_path(
     state: &AppState,
     mineru: &MinerUClient,
@@ -657,6 +734,9 @@ async fn schedule_path(
     let Ok(path) = dunce::canonicalize(path) else {
         return;
     };
+    if active.lock().await.is_relocating(&path) {
+        return;
+    }
     let settings = state.settings.read().await.clone();
     if (settings.monitoring_paused && !request.is_force())
         || !is_supported(&path)
@@ -667,10 +747,11 @@ async fn schedule_path(
     let Some(profile) = matching_profile(&settings.profiles, &path) else {
         return;
     };
-    let Some(control) = state.profile_control(&profile.id) else {
+    let Some(control) = state.profile_control_for(&profile).await else {
         return;
     };
-    if let Ok(Some(task)) = state.storage.find_by_source(&path.to_string_lossy())
+    if state.conversion_priority.front().is_some()
+        && let Ok(Some(task)) = state.storage.find_by_source(&path.to_string_lossy())
         && state.conversion_priority.contains(&task.id)
         && (request == ScheduleRequest::Normal || !state.conversion_priority.allows(&task.id))
     {
@@ -710,6 +791,15 @@ async fn schedule_path(
         .map(|duration| duration.as_millis() as i64)
         .unwrap_or_default();
     let queued_task_result = run_if_profile_active(&control, || {
+        // Fallback discovery can see an existing mirror with no task claiming
+        // its output. Keep that file and allow the next scan to retry if it is moved.
+        if state
+            .storage
+            .find_by_source(&path.to_string_lossy())?
+            .is_none_or(|task| task.output_path.is_none())
+        {
+            ensure_new_output_available(&output)?;
+        }
         state.storage.queue_task(
             &profile,
             &path,
@@ -794,8 +884,8 @@ async fn schedule_path(
             } => result,
         };
         if let Err(error) = result
-            && !control.is_cancelled()
             && !is_profile_cancelled(&error)
+            && let Ok(_permit) = control.write_permit().await
         {
             let _ = state.storage.set_status(
                 &queued_task_id,
@@ -1267,6 +1357,9 @@ fn spawn_mineru_part(
             result = async {
             let _operation_permit = control.write_permit().await?;
             let _permit = semaphore.acquire_owned().await?;
+            if state.storage.get_mineru_part(&part.id)?.is_none() {
+                return Ok(());
+            }
             if (state.is_paused() || !state.conversion_priority.allows(&part.parent_task_id))
                 && !resume_existing
             {
@@ -1285,8 +1378,8 @@ fn spawn_mineru_part(
                 );
             }
         } else if let Err(error) = result
-            && !control.is_cancelled()
             && !is_profile_cancelled(&error)
+            && let Ok(_permit) = control.write_permit().await
         {
             let status = mineru_failure_status(&error);
             let _ =
@@ -1579,8 +1672,19 @@ async fn resume_interrupted(
     mineru: &MinerUClient,
     active: &SharedActivePaths,
     semaphore: &Arc<Semaphore>,
+    profile_id: Option<&str>,
 ) -> Result<()> {
-    state.storage.reset_interrupted_parent_merges()?;
+    state.storage.reset_interrupted_parent_merges(profile_id)?;
+    let profile_tasks = profile_id
+        .map(|id| {
+            state.storage.list_profile_tasks(id).map(|tasks| {
+                tasks
+                    .into_iter()
+                    .map(|task| task.id)
+                    .collect::<HashSet<_>>()
+            })
+        })
+        .transpose()?;
     let parts = state.storage.list_mineru_parts_with_statuses(&[
         JobStatus::Queued,
         JobStatus::Uploading,
@@ -1589,7 +1693,11 @@ async fn resume_interrupted(
         JobStatus::Completed,
     ])?;
     let mut parents_to_finalize = HashSet::new();
-    for part in parts {
+    for part in parts.into_iter().filter(|part| {
+        profile_tasks
+            .as_ref()
+            .is_none_or(|ids| ids.contains(&part.parent_task_id))
+    }) {
         parents_to_finalize.insert(part.parent_task_id.clone());
         match part.status {
             JobStatus::Completed if part.artifact_ready => {}
@@ -1624,7 +1732,10 @@ async fn resume_interrupted(
         JobStatus::Converting,
         JobStatus::Queued,
     ])?;
-    for task in tasks {
+    for task in tasks
+        .into_iter()
+        .filter(|task| profile_id.is_none_or(|id| task.profile_id == id))
+    {
         if task.engine == ConversionEngine::Mineru
             && matches!(task.status, JobStatus::Processing | JobStatus::Downloading)
             && task.mineru_batch_id.is_some()
@@ -1682,7 +1793,7 @@ async fn resume_mineru(
         dispatch_pending(state, path, pending);
         return;
     };
-    let Some(control) = state.profile_control(&profile.id) else {
+    let Some(control) = state.profile_control_for(&profile).await else {
         let pending = active.lock().await.finish(&path);
         dispatch_pending(state, path, pending);
         return;
@@ -1698,6 +1809,11 @@ async fn resume_mineru(
             let _operation_permit = control.write_permit().await?;
             let _permit = semaphore.acquire_owned().await?;
             if !state.conversion_priority.allows(&task.id) { return Ok(()); }
+            if state.storage.get_task(&task.id)?.is_none_or(|current| {
+                current.output_path != task.output_path || current.mineru_batch_id != task.mineru_batch_id
+            }) {
+                return Ok(());
+            }
             let token = AppState::read_mineru_token()?;
             let base_url = state.settings.read().await.mineru_base_url.clone();
             let batch_id = task
@@ -1771,8 +1887,8 @@ async fn resume_mineru(
             } => result,
         };
         if let Err(error) = result
-            && !control.is_cancelled()
             && !is_profile_cancelled(&error)
+            && let Ok(_permit) = control.write_permit().await
         {
             let _ = state.storage.set_status(
                 &task.id,
@@ -2050,7 +2166,7 @@ async fn reconcile_missing_sources(state: &AppState, active: &SharedActivePaths)
         .into_iter()
         .filter(|profile| profile.enabled)
     {
-        let Some(control) = state.profile_control(&profile.id) else {
+        let Some(control) = state.profile_control_for(&profile).await else {
             continue;
         };
         let Ok(write_permit) = control.write_permit().await else {
@@ -2070,6 +2186,9 @@ async fn reconcile_missing_sources(state: &AppState, active: &SharedActivePaths)
         }
         for task in state.storage.list_profile_tasks(&profile.id)? {
             let source = Path::new(&task.source_path);
+            if active.lock().await.is_relocating(source) {
+                continue;
+            }
             match std::fs::symlink_metadata(source) {
                 Ok(_) => continue,
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -2192,25 +2311,6 @@ async fn verify_source_version(path: &Path, expected_hash: &str) -> Result<()> {
         anyhow::bail!("源文件已变化，当前转换结果已作废");
     }
     Ok(())
-}
-
-fn sha256_file(path: &Path) -> Result<String> {
-    let mut file = File::open(path)?;
-    let mut hasher = Sha256::new();
-    let mut buffer = vec![0_u8; 1024 * 1024];
-    loop {
-        let read = file.read(&mut buffer)?;
-        if read == 0 {
-            break;
-        }
-        hasher.update(&buffer[..read]);
-    }
-    let digest = hasher.finalize();
-    let mut encoded = String::with_capacity(digest.len() * 2);
-    for byte in digest {
-        write!(&mut encoded, "{byte:02x}").expect("writing to a String cannot fail");
-    }
-    Ok(encoded)
 }
 
 fn mineru_failure_status(error: &anyhow::Error) -> JobStatus {
@@ -2454,7 +2554,7 @@ mod tests {
     #[tokio::test]
     async fn mixed_pdf_fallback_uploads_whole_document_with_one_worker_permit() {
         use crate::local_conversion::tests::write_pdf;
-        use std::io::Write as _;
+        use std::io::{Read as _, Write as _};
         use std::net::TcpListener;
         let (_root, state, profile, _active, mineru, _semaphore) = priority_fixture().await;
         state.set_paused_flag(false);
@@ -3133,6 +3233,7 @@ mod tests {
             &profile,
             &input,
             &crate::models::default_enabled_extensions(),
+            &[],
         )
         .unwrap();
 

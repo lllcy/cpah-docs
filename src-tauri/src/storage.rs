@@ -11,6 +11,11 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
 
+mod output_migration;
+mod source_rename;
+pub(crate) use output_migration::output_directory_changes;
+pub(crate) use source_rename::{OUTPUT_ALREADY_EXISTS, renamed_directory_path};
+
 #[derive(Clone)]
 pub struct Storage {
     db_path: PathBuf,
@@ -788,14 +793,16 @@ impl Storage {
         )? == 1)
     }
 
-    pub fn reset_interrupted_parent_merges(&self) -> Result<usize> {
+    pub fn reset_interrupted_parent_merges(&self, profile_id: Option<&str>) -> Result<usize> {
         Ok(self.open()?.execute(
             "UPDATE tasks SET status=?1, error=NULL, updated_at=?2
-             WHERE status=?3 AND id IN (SELECT DISTINCT parent_task_id FROM mineru_parts)",
+             WHERE status=?3 AND (?4 IS NULL OR profile_id=?4)
+             AND id IN (SELECT DISTINCT parent_task_id FROM mineru_parts)",
             params![
                 JobStatus::WaitingParts.as_str(),
                 Utc::now().to_rfc3339(),
-                JobStatus::Converting.as_str()
+                JobStatus::Converting.as_str(),
+                profile_id,
             ],
         )?)
     }
@@ -1293,11 +1300,12 @@ impl Storage {
         )?)
     }
 
-    pub fn requeue_interrupted_tag_jobs(&self) -> Result<usize> {
+    pub fn requeue_interrupted_tag_jobs(&self, profile_id: Option<&str>) -> Result<usize> {
         Ok(self.open()?.execute(
-            "UPDATE tag_jobs SET status='queued', error='程序上次在任务执行中退出，已重新排队', updated_at=?1
-             WHERE status IN ('reading', 'writing')",
-            [Utc::now().to_rfc3339()],
+            "UPDATE tag_jobs SET status='queued', updated_at=?1,
+             error=CASE WHEN ?2 IS NULL THEN '程序上次在任务执行中退出，已重新排队' ELSE NULL END
+             WHERE status IN ('reading', 'writing') AND (?2 IS NULL OR profile_id=?2)",
+            params![Utc::now().to_rfc3339(), profile_id],
         )?)
     }
 }
@@ -1723,7 +1731,7 @@ mod tests {
             (2, 120, 30)
         );
 
-        assert_eq!(storage.requeue_interrupted_tag_jobs().unwrap(), 1);
+        assert_eq!(storage.requeue_interrupted_tag_jobs(None).unwrap(), 1);
         let recovered = storage.get_tag_job(&job.id).unwrap().unwrap();
         assert_eq!(recovered.status, TagJobStatus::Queued);
         assert!(recovered.error.unwrap().contains("重新排队"));
@@ -1932,7 +1940,7 @@ mod tests {
             storage.get_task(&parent.id).unwrap().unwrap().status,
             JobStatus::Converting
         );
-        assert_eq!(storage.reset_interrupted_parent_merges().unwrap(), 1);
+        assert_eq!(storage.reset_interrupted_parent_merges(None).unwrap(), 1);
         assert_eq!(
             storage.get_task(&parent.id).unwrap().unwrap().status,
             JobStatus::WaitingParts

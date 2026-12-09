@@ -443,7 +443,7 @@ fn read_categories(path: &Path) -> Vec<String> {
         .collect()
 }
 
-fn frontmatter_yaml(text: &str) -> Option<&str> {
+pub(crate) fn frontmatter_yaml(text: &str) -> Option<&str> {
     let opening_end = if text.starts_with("---\r\n") {
         5
     } else if text.starts_with("---\n") {

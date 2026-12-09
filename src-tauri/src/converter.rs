@@ -2,9 +2,10 @@ pub use crate::local_conversion::{LocalConversion, convert as convert_locally};
 use crate::models::{ConversionEngine, TaskRecord, WatchProfile};
 use anyhow::{Context, Result, bail};
 use chrono::Utc;
+use sha2::{Digest, Sha256};
 use std::ffi::OsString;
 use std::fs;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use uuid::Uuid;
 
@@ -589,6 +590,27 @@ pub fn asset_path_for_output(output: &Path) -> Option<PathBuf> {
     let file_name = output.file_name()?.to_string_lossy();
     let source_name = file_name.strip_suffix(".md").unwrap_or(&file_name);
     Some(output.with_file_name(format!("{source_name}.assets")))
+}
+
+pub(crate) fn sha256_file(path: &Path) -> Result<String> {
+    use std::fmt::Write as _;
+
+    let mut file = fs::File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buffer = vec![0_u8; 1024 * 1024];
+    loop {
+        let read = file.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+    }
+    let digest = hasher.finalize();
+    let mut encoded = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        write!(&mut encoded, "{byte:02x}").expect("writing to a String cannot fail");
+    }
+    Ok(encoded)
 }
 
 pub fn remove_generated_output(

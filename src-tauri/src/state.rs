@@ -1,6 +1,6 @@
 use crate::index_runtime::IndexRuntimeMessage;
 use crate::locale::Language;
-use crate::models::AppSettings;
+use crate::models::{AppSettings, WatchProfile};
 use crate::priority_queue::PriorityQueue;
 use crate::runtime::RuntimeMessage;
 use crate::storage::Storage;
@@ -11,7 +11,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use tokio::sync::{OwnedRwLockReadGuard, RwLock, mpsc};
+use tokio::sync::{OwnedRwLockReadGuard, OwnedRwLockWriteGuard, RwLock, mpsc};
 use tokio_util::sync::CancellationToken;
 
 const KEYRING_SERVICE: &str = "CPAHDocs";
@@ -38,6 +38,13 @@ pub struct ProfileRuntimeControl {
 }
 
 impl ProfileRuntimeControl {
+    pub(crate) fn try_relocation_permit(&self) -> Option<OwnedRwLockWriteGuard<()>> {
+        if self.is_cancelled() {
+            return None;
+        }
+        self.write_barrier.clone().try_write_owned().ok()
+    }
+
     pub(crate) fn new() -> Self {
         Self {
             cancellation: CancellationToken::new(),
@@ -108,6 +115,7 @@ pub struct AppState {
     pub conversion_priority: Arc<PriorityQueue>,
     pub classification_priority: Arc<PriorityQueue>,
     pub settings: Arc<RwLock<AppSettings>>,
+    pub(crate) profile_changes: Arc<tokio::sync::Mutex<()>>,
     chinese_ui: Arc<AtomicBool>,
     monitoring_paused: Arc<AtomicBool>,
     paused: Arc<AtomicBool>,
@@ -144,6 +152,7 @@ impl AppState {
             conversion_priority: Arc::new(PriorityQueue::default()),
             classification_priority: Arc::new(PriorityQueue::default()),
             settings: Arc::new(RwLock::new(settings)),
+            profile_changes: Arc::new(tokio::sync::Mutex::new(())),
             chinese_ui: Arc::new(AtomicBool::new(language == Language::Chinese)),
             monitoring_paused: Arc::new(AtomicBool::new(monitoring_paused)),
             paused: Arc::new(AtomicBool::new(paused)),
@@ -271,6 +280,29 @@ impl AppState {
             .expect("profile controls lock poisoned")
             .get(profile_id)
             .cloned()
+    }
+
+    pub(crate) async fn profile_control_for(
+        &self,
+        profile: &WatchProfile,
+    ) -> Option<ProfileRuntimeControl> {
+        let settings = self.settings.read().await;
+        settings.profiles.iter().find(|current| {
+            current.id == profile.id
+                && current.input_dir == profile.input_dir
+                && current.output_dir == profile.output_dir
+        })?;
+        self.profile_control(&profile.id)
+    }
+
+    pub(crate) fn renew_profile_controls(&self, profile_ids: &[String]) {
+        let mut controls = self
+            .profile_controls
+            .lock()
+            .expect("profile controls lock poisoned");
+        for id in profile_ids {
+            controls.insert(id.clone(), ProfileRuntimeControl::new());
+        }
     }
 
     pub fn ensure_profile_controls<'a>(&self, profile_ids: impl IntoIterator<Item = &'a str>) {

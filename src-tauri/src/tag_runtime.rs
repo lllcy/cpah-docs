@@ -64,7 +64,7 @@ async fn run(
     sender: mpsc::UnboundedSender<TagRuntimeMessage>,
     mut receiver: mpsc::UnboundedReceiver<TagRuntimeMessage>,
 ) -> Result<()> {
-    state.storage.requeue_interrupted_tag_jobs()?;
+    state.storage.requeue_interrupted_tag_jobs(None)?;
     let event_sender = sender.clone();
     let mut watcher =
         notify::recommended_watcher(move |result: notify::Result<Event>| match result {
@@ -176,7 +176,8 @@ async fn queue_priority_file(
     AppState::read_agent_api_key()?;
     let (profile, source) = crate::file_actions::source_file(&settings, profile_id, relative)?;
     let control = state
-        .profile_control(&profile.id)
+        .profile_control_for(&profile)
+        .await
         .context(ProfileCancelled)?;
     let _operation_permit = control.write_permit().await?;
     let output = crate::file_actions::classification_output(&state.storage, &profile, &source)?;
@@ -397,7 +398,7 @@ async fn enqueue_path(
         return Ok(());
     }
     let hash = schema_hash(&profile.tagging)?;
-    let Some(control) = state.profile_control(&profile.id) else {
+    let Some(control) = state.profile_control_for(profile).await else {
         return Ok(());
     };
     let Ok(_operation_permit) = control.write_permit().await else {
@@ -428,7 +429,7 @@ async fn apply_profile_rules(
     else {
         anyhow::bail!("找不到监控目录");
     };
-    let Some(control) = state.profile_control(profile_id) else {
+    let Some(control) = state.profile_control_for(&profile).await else {
         return Ok(());
     };
     let Ok(_operation_permit) = control.write_permit().await else {
@@ -530,15 +531,31 @@ async fn pump_queue(
         let Some(profile) = settings
             .profiles
             .iter()
-            .find(|profile| profile.id == job.profile_id && classification_enabled(profile))
+            .find(|profile| profile.id == job.profile_id)
         else {
+            continue;
+        };
+        let Some(control) = state.profile_control_for(profile).await else {
+            continue;
+        };
+        let Ok(operation_permit) = control.write_permit().await else {
+            continue;
+        };
+        // A relocation can change the path and status after the queue snapshot.
+        let Some(job) = state.storage.get_tag_job(&job.id)? else {
+            continue;
+        };
+        if job.status != TagJobStatus::Queued {
+            continue;
+        }
+        if !classification_enabled(profile) {
             state.storage.set_tag_job_status(
                 &job.id,
                 TagJobStatus::Cancelled,
                 Some("目录文档分类功能已关闭"),
             )?;
             continue;
-        };
+        }
         let current_schema = schema_hash(&profile.tagging)?;
         if current_schema != job.schema_hash {
             state.storage.set_tag_job_status(
@@ -557,12 +574,6 @@ async fn pump_queue(
             )?;
             continue;
         }
-        let Some(control) = state.profile_control(&job.profile_id) else {
-            continue;
-        };
-        let Ok(operation_permit) = control.write_permit().await else {
-            continue;
-        };
         {
             let mut running = active.lock().await;
             if !running.paths.insert(path.clone()) {
@@ -595,46 +606,48 @@ async fn pump_queue(
                     control.clone(),
                 ) => result,
             };
-            match result {
-                Ok(result) => {
-                    let result_json = serde_json::to_string(&result.categories)
-                        .unwrap_or_else(|_| "[]".to_string());
-                    if let Err(error) = state.storage.complete_tag_job(
-                        &job_id,
-                        &result.content_hash,
-                        &result_json,
-                        result.read_bytes,
-                        result.total_bytes,
-                        result.api_calls,
-                        result.input_tokens,
-                        result.output_tokens,
-                    ) {
-                        tracing::error!(job_id = %job_id, error = %format!("{error:#}"), "failed to complete tag job");
-                    } else {
-                        let current = state
-                            .settings
-                            .read()
-                            .await
-                            .profiles
-                            .iter()
-                            .find(|profile| profile.id == job.profile_id)
-                            .and_then(|profile| schema_hash(&profile.tagging).ok());
-                        if current.as_deref() != Some(captured_schema.as_str()) {
-                            let _ = state.storage.set_tag_job_status(
-                                &job_id,
-                                TagJobStatus::Outdated,
-                                Some("任务执行期间分类规则发生变化"),
-                            );
+            if let Ok(_permit) = control.write_permit().await {
+                match result {
+                    Ok(result) => {
+                        let result_json = serde_json::to_string(&result.categories)
+                            .unwrap_or_else(|_| "[]".to_string());
+                        if let Err(error) = state.storage.complete_tag_job(
+                            &job_id,
+                            &result.content_hash,
+                            &result_json,
+                            result.read_bytes,
+                            result.total_bytes,
+                            result.api_calls,
+                            result.input_tokens,
+                            result.output_tokens,
+                        ) {
+                            tracing::error!(job_id = %job_id, error = %format!("{error:#}"), "failed to complete tag job");
+                        } else {
+                            let current = state
+                                .settings
+                                .read()
+                                .await
+                                .profiles
+                                .iter()
+                                .find(|profile| profile.id == job.profile_id)
+                                .and_then(|profile| schema_hash(&profile.tagging).ok());
+                            if current.as_deref() != Some(captured_schema.as_str()) {
+                                let _ = state.storage.set_tag_job_status(
+                                    &job_id,
+                                    TagJobStatus::Outdated,
+                                    Some("任务执行期间分类规则发生变化"),
+                                );
+                            }
                         }
                     }
-                }
-                Err(error) => {
-                    if !control.is_cancelled() && !is_profile_cancelled(&error) {
-                        let _ = state.storage.set_tag_job_status(
-                            &job_id,
-                            TagJobStatus::Failed,
-                            Some(&format!("{error:#}")),
-                        );
+                    Err(error) => {
+                        if !control.is_cancelled() && !is_profile_cancelled(&error) {
+                            let _ = state.storage.set_tag_job_status(
+                                &job_id,
+                                TagJobStatus::Failed,
+                                Some(&format!("{error:#}")),
+                            );
+                        }
                     }
                 }
             }
@@ -643,7 +656,7 @@ async fn pump_queue(
                 running.paths.remove(&path);
                 running.force_after.remove(&path)
             };
-            if pending_force {
+            if pending_force && !control.is_cancelled() {
                 let _ = sender.send(TagRuntimeMessage::Path { path, force: true });
             } else {
                 let _ = sender.send(TagRuntimeMessage::Pump);

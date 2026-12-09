@@ -8,6 +8,7 @@ use crate::models::{
 };
 use crate::runtime::RuntimeMessage;
 use crate::state::{AppState, ProfileRuntimeControl};
+use crate::storage::output_directory_changes;
 use crate::tag_runtime::{self, TagRuntimeMessage};
 use crate::tagging::{
     schema_hash, test_classification_connection, validate_agent_base_url, validate_tagging_config,
@@ -266,7 +267,27 @@ pub async fn save_settings(
     Ok(settings)
 }
 
-async fn save_settings_core(
+pub(crate) async fn save_settings_core(
+    state: &AppState,
+    settings: AppSettings,
+    expected_profile_ids: &[String],
+) -> CommandResult<(
+    AppSettings,
+    Vec<String>,
+    Vec<ProfileRuntimeControl>,
+    Vec<String>,
+)> {
+    let state = state.clone();
+    let expected_profile_ids = expected_profile_ids.to_vec();
+    // Keep the control rotation and disk save together if the request is dropped.
+    tokio::spawn(
+        async move { save_settings_serialized(&state, settings, &expected_profile_ids).await },
+    )
+    .await
+    .map_err(display_error)?
+}
+
+async fn save_settings_serialized(
     state: &AppState,
     mut settings: AppSettings,
     expected_profile_ids: &[String],
@@ -279,20 +300,56 @@ async fn save_settings_core(
     // Agent 连接只允许通过凭据命令修改。分类规则本身可以安全自动保存；
     // 保存后只建立“从现在开始”的基线，不会把历史 Markdown 批量送给模型。
     validate_settings(&mut settings).map_err(display_error)?;
+    let _profile_changes = state.profile_changes.lock().await;
+    let output_changes = {
+        let live = state.settings.read().await;
+        let actual_ids = live
+            .profiles
+            .iter()
+            .map(|profile| profile.id.as_str())
+            .collect::<HashSet<_>>();
+        let expected_ids = expected_profile_ids
+            .iter()
+            .map(String::as_str)
+            .collect::<HashSet<_>>();
+        if actual_ids != expected_ids || expected_ids.len() != expected_profile_ids.len() {
+            return Err("监控目录已在其他窗口变更，请重新载入后再保存".to_string());
+        }
+        output_directory_changes(&live, &settings)
+            .map(|(_, new)| new.id.clone())
+            .collect::<Vec<_>>()
+    };
+    let suspended = output_changes
+        .iter()
+        .filter_map(|id| state.begin_profile_removal(id))
+        .collect::<Vec<_>>();
+    for control in suspended {
+        control.wait_for_writers().await;
+    }
+    let migration = if output_changes.is_empty() {
+        None
+    } else {
+        let previous = state.settings.read().await.clone();
+        let next = settings.clone();
+        let storage = state.storage.clone();
+        let result =
+            tokio::task::spawn_blocking(move || storage.plan_output_migration(&previous, &next))
+                .await;
+        match result
+            .map_err(display_error)
+            .and_then(|plan| plan.map_err(display_error))
+        {
+            Ok(plan) => Some(plan),
+            Err(error) => {
+                let _live = state.settings.write().await;
+                state.renew_profile_controls(&output_changes);
+                recover_output_migration_workers(state, &output_changes);
+                return Err(error);
+            }
+        }
+    };
     let mut live = state.settings.write().await;
     let current = live.clone();
-    let actual_ids = current
-        .profiles
-        .iter()
-        .map(|profile| profile.id.as_str())
-        .collect::<HashSet<_>>();
-    let expected_ids = expected_profile_ids
-        .iter()
-        .map(String::as_str)
-        .collect::<HashSet<_>>();
-    if actual_ids != expected_ids || expected_ids.len() != expected_profile_ids.len() {
-        return Err("监控目录已在其他窗口变更，请重新载入后再保存".to_string());
-    }
     let removed_profile_ids = current
         .profiles
         .iter()
@@ -317,15 +374,32 @@ async fn save_settings_core(
         .collect::<Vec<_>>();
     settings.mineru_configured =
         AppState::read_mineru_token().is_ok_and(|token| !token.trim().is_empty());
-    // 保存、控制对象切换和取消必须在同一设置写锁内完成。
+    // Publish the new settings and runtime controls under the same lock.
     settings.agent = live.agent.clone();
     settings.monitoring_paused = live.monitoring_paused;
     settings.paused = live.paused;
     settings.classification_paused = live.classification_paused;
-    state
-        .storage
-        .save_settings(&settings)
-        .map_err(display_error)?;
+    if let Some(migration) = migration {
+        let storage = state.storage.clone();
+        let next = settings.clone();
+        let saved = tokio::task::spawn_blocking(move || {
+            storage.save_settings_with_output_migration(&current, &next, migration)
+        })
+        .await;
+        state.renew_profile_controls(&output_changes);
+        if let Err(error) = saved
+            .map_err(display_error)
+            .and_then(|result| result.map_err(display_error))
+        {
+            recover_output_migration_workers(state, &output_changes);
+            return Err(error);
+        }
+    } else {
+        state
+            .storage
+            .save_settings(&settings)
+            .map_err(display_error)?;
+    }
     *live = settings.clone();
     state.ensure_profile_controls(settings.profiles.iter().map(|profile| profile.id.as_str()));
     let controls = removed_profile_ids
@@ -333,6 +407,18 @@ async fn save_settings_core(
         .filter_map(|profile_id| state.begin_profile_removal(profile_id))
         .collect();
     Ok((settings, removed_profile_ids, controls, tag_baselines))
+}
+
+fn recover_output_migration_workers(state: &AppState, profile_ids: &[String]) {
+    for profile_id in profile_ids {
+        if let Err(error) = state.storage.requeue_interrupted_tag_jobs(Some(profile_id)) {
+            tracing::error!(%profile_id, error = %format!("{error:#}"), "profile classification recovery failed");
+        }
+        let _ = state.send_runtime(RuntimeMessage::RecoverInterrupted {
+            profile_id: profile_id.clone(),
+        });
+    }
+    let _ = state.send_tag_runtime(TagRuntimeMessage::Pump);
 }
 
 #[tauri::command]
@@ -355,6 +441,7 @@ pub async fn remove_profile(
 }
 
 async fn remove_profile_core(state: &AppState, profile_id: &str) -> CommandResult<AppSettings> {
+    let _profile_changes = state.profile_changes.lock().await;
     let (settings, controls) = {
         let mut live = state.settings.write().await;
         if !live.profiles.iter().any(|profile| profile.id == profile_id) {

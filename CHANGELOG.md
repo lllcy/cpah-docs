@@ -6,6 +6,11 @@ Notable changes are recorded here. Versions follow [Semantic Versioning](https:/
 
 ## [Unreleased]
 
+### Fixed
+
+- Paired subfolder rename events preserve conversion records, generated Markdown, assets, and classification records, including when a child and its parent are renamed in succession. Priority conversions wait for the rename to finish. Fallback scanning preserves existing Markdown at conflicting paths and continues discovering other files.
+- Switching a watch profile's output directory reuses verified copies of completed Markdown and attachments and retains their classification records. Missing or invalid results are queued for conversion.
+
 ## [1.4.0] - 2026-10-08
 
 ### Added

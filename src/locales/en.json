@@ -202,6 +202,8 @@
   "请先在“格式说明”中启用此格式。": "Enable this format on the Formats page first.",
   "此格式不支持转换。": "This format cannot be converted.",
   "此文件正在转换。": "This file is being converted.",
+  "文件夹正在同步重命名，请稍后重试": "The folder rename is being synchronized. Try again shortly.",
+  "同名输出已存在，为保留原文件，未开始转换": "An output file with the same name already exists. Conversion was skipped to preserve it.",
   "请等待当前分类完成。": "Wait for the current classification to finish.",
   "此文件正在分类。": "This file is being classified.",
   "请先转换此文件，再进行分类。": "Convert this file before classifying it.",
