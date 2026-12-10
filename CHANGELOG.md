@@ -6,6 +6,8 @@ Notable changes are recorded here. Versions follow [Semantic Versioning](https:/
 
 ## [Unreleased]
 
+## [1.5.4] - 2026-12-10
+
 ### Fixed
 
 - Paired subfolder rename events preserve conversion records, generated Markdown, assets, and classification records, including when a child and its parent are renamed in succession. Priority conversions wait for the rename to finish. Fallback scanning preserves existing Markdown at conflicting paths and continues discovering other files.
