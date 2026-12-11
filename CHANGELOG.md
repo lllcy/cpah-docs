@@ -6,6 +6,25 @@ Notable changes are recorded here. Versions follow [Semantic Versioning](https:/
 
 ## [Unreleased]
 
+## [1.5.5] - 2026-12-11
+
+### Changed and improved
+
+- Simplified converted Markdown YAML frontmatter to retain only `source` (plus `cpah_categories` when classified), aggregating bounded conversion warnings into a document footer blockquote, and optimized classification pre-reading to skip oversized legacy frontmatter.
+- Added SQLite connection pooling with `updated_at` indexes, eliminated `O(N²)` stem-collision directory scans, separated local conversion and MinerU cloud concurrency permits, buffered MinerU streaming downloads, reused Agent HTTP connections, and added virtualized rendering for large task and classification lists.
+- Enabled LTO and symbol stripping in Cargo release builds, improved macOS menu-bar left-click menu behavior, and made tray quit wait cleanly for active write barriers before exiting.
+
+### Security
+
+- Restricted `open_managed_path` to verified non-link paths within configured roots and safe document extensions, blocking direct execution of executables, scripts, and macOS application bundles.
+- Enforced HTTPS and redirect rejection for MinerU API and pre-signed transfer URLs (limiting loopback HTTP to local deployments), tightened Tauri window capabilities and CSP, unified Windows NTFS junction guards across conversion, classification, and indexing, and hardened embedded QPDF cache integrity verification against planted files and equal-length tampering.
+
+### Fixed
+
+- Fixed silent loss of `cpah_categories` in `index.md` for >256 KiB UTF-8/CJK Markdown files when frontmatter reads split multi-byte characters.
+- Isolated per-profile watcher and scan failures in classification and index runtimes, prevented `Instant::now() - DEBOUNCE` underflow panics, and recovered logging after transient rotation locks.
+- Fixed MinerU multipart restart recovery, active `downloading` part deletion protection, two-phase SQLite path updates during directory renames (including macOS case-insensitive APFS), atomic Agent credential rollback on settings save failure, frontend settings synchronization races, and `SHA256SUMS.txt` line endings in CI releases.
+
 ## [1.5.4] - 2026-12-10
 
 ### Fixed
