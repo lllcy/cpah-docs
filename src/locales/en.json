@@ -654,5 +654,10 @@
   "该开关只控制当前目录；全部暂停时，已启用目录也不会监听。": "This switch controls this folder only. Global pause also stops watching enabled folders.",
   "全部目录已暂停监听；已有待执行任务不受影响。": "Watching paused for all folders. Existing queued tasks are unaffected.",
   "全部目录已开始监听；正在扫描并把发现的文件加入待执行。": "Watching started for all enabled folders. Discovered files are being scanned and queued.",
-  "全部目录已暂停监听，请先点击“全部开始监听”再重新扫描目录": "Watching is paused globally. Click “Start all watching” before rescanning"
+  "全部目录已暂停监听，请先点击“全部开始监听”再重新扫描目录": "Watching is paused globally. Click “Start all watching” before rescanning",
+  "类别名称": "Category name",
+  "判断说明": "Criteria",
+  "转换后台未能响应": "Conversion runtime did not respond",
+  "分类后台未能响应": "Classification runtime did not respond",
+  "HTTP 仅允许用于 localhost 或回环 IP；远程服务必须使用 HTTPS": "HTTP is only allowed for localhost or loopback IPs; remote services must use HTTPS"
 }

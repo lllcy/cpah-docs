@@ -12,7 +12,7 @@ publish = false
 
 [lib]
 name = "cpah_docs_lib"
-crate-type = ["staticlib", "cdylib", "rlib"]
+crate-type = ["rlib"]
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
@@ -55,3 +55,7 @@ tauri-plugin-single-instance = "=2.4.5"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem"] }
+
+[profile.release]
+lto = "thin"
+strip = "symbols"

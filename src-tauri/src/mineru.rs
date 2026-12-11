@@ -1,6 +1,7 @@
 use crate::converter::asset_reference_variants;
 #[cfg(test)]
 use crate::converter::{ConversionArtifact, ConversionAsset};
+use crate::fs_guard::{validate_service_base_url, validate_transfer_url};
 use crate::state::ProfileRuntimeControl;
 use anyhow::{Context, Result, bail};
 use reqwest::Client;
@@ -10,7 +11,9 @@ use std::fs::{self, File};
 use std::io::Cursor;
 use std::io::{Read, Seek, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
+use tokio::sync::Semaphore;
 use tokio_util::io::ReaderStream;
 use uuid::Uuid;
 use zip::ZipArchive;
@@ -25,6 +28,7 @@ const MAX_ZIP_ENTRIES: usize = 20_000;
 #[derive(Clone)]
 pub struct MinerUClient {
     http: Client,
+    cloud_semaphore: Arc<Semaphore>,
 }
 
 #[derive(Debug, Clone)]
@@ -93,9 +97,15 @@ impl MinerUClient {
     pub fn new() -> Result<Self> {
         Ok(Self {
             http: Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
                 .timeout(Duration::from_secs(600))
                 .build()?,
+            cloud_semaphore: Arc::new(Semaphore::new(2)),
         })
+    }
+
+    pub fn cloud_semaphore(&self) -> Arc<Semaphore> {
+        self.cloud_semaphore.clone()
     }
 
     pub async fn submit(
@@ -105,6 +115,7 @@ impl MinerUClient {
         base_url: &str,
         token: &str,
     ) -> Result<MinerUSubmission> {
+        let base_url = validate_service_base_url(base_url, "MinerU API 地址")?;
         let data_id = Uuid::new_v4().simple().to_string();
         let file_name = source_path
             .file_name()
@@ -125,10 +136,7 @@ impl MinerUClient {
         };
         let response = self
             .http
-            .post(format!(
-                "{}/file-urls/batch",
-                base_url.trim_end_matches('/')
-            ))
+            .post(format!("{base_url}/file-urls/batch"))
             .bearer_auth(token)
             .json(&request)
             .send()
@@ -142,6 +150,7 @@ impl MinerUClient {
             .into_iter()
             .next()
             .context("MinerU 未返回上传地址")?;
+        validate_transfer_url(&upload_url, "MinerU 上传地址")?;
         Ok(MinerUSubmission {
             batch_id: data.batch_id,
             data_id,
@@ -150,6 +159,7 @@ impl MinerUClient {
     }
 
     pub async fn upload(&self, source_path: &Path, upload_url: &str) -> Result<()> {
+        validate_transfer_url(upload_url, "MinerU 上传地址")?;
         let size = tokio::fs::metadata(source_path).await?.len();
         if size > MAX_UPLOAD_BYTES {
             bail!("待上传文件超过 512 MiB 安全上限：{}", source_path.display());
@@ -178,20 +188,52 @@ impl MinerUClient {
     where
         F: FnMut(&ExtractResult) -> Result<()>,
     {
-        let endpoint = format!(
-            "{}/extract-results/batch/{batch_id}",
-            base_url.trim_end_matches('/')
-        );
+        let base_url = validate_service_base_url(base_url, "MinerU API 地址")?;
+        let endpoint = format!("{base_url}/extract-results/batch/{batch_id}");
+        let mut consecutive_transient_errors = 0_u8;
         for _ in 0..360 {
-            let response = self
-                .http
-                .get(&endpoint)
-                .bearer_auth(token)
-                .send()
-                .await?
-                .error_for_status()?
-                .json::<ApiResponse<ExtractData>>()
-                .await?;
+            let response = match self.http.get(&endpoint).bearer_auth(token).send().await {
+                Ok(resp) => {
+                    let status = resp.status();
+                    if status == reqwest::StatusCode::TOO_MANY_REQUESTS || status.is_server_error()
+                    {
+                        consecutive_transient_errors += 1;
+                        if consecutive_transient_errors > 3 {
+                            resp.error_for_status()?;
+                        }
+                        tokio::time::sleep(Duration::from_secs(5)).await;
+                        continue;
+                    }
+                    match resp
+                        .error_for_status()?
+                        .json::<ApiResponse<ExtractData>>()
+                        .await
+                    {
+                        Ok(parsed) => {
+                            consecutive_transient_errors = 0;
+                            parsed
+                        }
+                        Err(error)
+                            if (error.is_timeout() || error.is_connect() || error.is_body())
+                                && consecutive_transient_errors < 3 =>
+                        {
+                            consecutive_transient_errors += 1;
+                            tokio::time::sleep(Duration::from_secs(5)).await;
+                            continue;
+                        }
+                        Err(error) => return Err(error.into()),
+                    }
+                }
+                Err(error)
+                    if (error.is_timeout() || error.is_connect())
+                        && consecutive_transient_errors < 3 =>
+                {
+                    consecutive_transient_errors += 1;
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                    continue;
+                }
+                Err(error) => return Err(error.into()),
+            };
             let data = require_api_data(response, "查询解析结果")?;
             if let Some(item) = data
                 .extract_result
@@ -303,6 +345,8 @@ impl MinerUClient {
         destination: &Path,
         control: &ProfileRuntimeControl,
     ) -> Result<()> {
+        const WRITE_BUFFER_BYTES: usize = 2 * 1024 * 1024;
+        validate_transfer_url(url, &format!("MinerU {label} 下载地址"))?;
         let mut response = self.http.get(url).send().await?.error_for_status()?;
         if response
             .content_length()
@@ -323,6 +367,7 @@ impl MinerUClient {
             .await
             .with_context(|| format!("无法创建 MinerU {label} 暂存文件"))?;
         let mut total = 0_u64;
+        let mut buffer = Vec::with_capacity(WRITE_BUFFER_BYTES.min(64 * 1024));
         while let Some(chunk) = response.chunk().await? {
             total = total
                 .checked_add(chunk.len() as u64)
@@ -330,20 +375,28 @@ impl MinerUClient {
             if total > limit {
                 bail!("MinerU {label} 超过下载安全上限");
             }
-            let chunk_path = destination.clone();
-            // Close the handle before releasing the permit, including when the
-            // async download is cancelled while blocking I/O is still running.
-            control
-                .run_write(move || {
-                    let mut file = fs::OpenOptions::new().append(true).open(chunk_path)?;
-                    file.write_all(&chunk)?;
-                    Ok(())
-                })
-                .await?;
+            buffer.extend_from_slice(&chunk);
+            if buffer.len() >= WRITE_BUFFER_BYTES {
+                let batch = std::mem::take(&mut buffer);
+                let chunk_path = destination.clone();
+                // Close the handle before releasing the permit, including when the
+                // async download is cancelled while blocking I/O is still running.
+                control
+                    .run_write(move || {
+                        let mut file = fs::OpenOptions::new().append(true).open(chunk_path)?;
+                        file.write_all(&batch)?;
+                        Ok(())
+                    })
+                    .await?;
+            }
         }
+        let tail = buffer;
         control
             .run_write(move || {
-                let file = fs::OpenOptions::new().write(true).open(destination)?;
+                let mut file = fs::OpenOptions::new().append(true).open(destination)?;
+                if !tail.is_empty() {
+                    file.write_all(&tail)?;
+                }
                 Ok(file.sync_all()?)
             })
             .await?;

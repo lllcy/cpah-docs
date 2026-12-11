@@ -176,6 +176,11 @@ pub(super) async fn process_events(
             continue;
         };
         let Some(control) = state.profile_control_for(&profile).await else {
+            active
+                .lock()
+                .await
+                .directory_renames
+                .retain(|pair| !renames.contains(pair));
             continue;
         };
         // Never wait here for a cloud request or a conversion worker: keep the

@@ -489,12 +489,17 @@ async fn run_agent_once(
 }
 
 pub(crate) fn build_agent_http_client() -> Result<reqwest::Client> {
-    reqwest::Client::builder()
+    static SHARED_CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    if let Some(client) = SHARED_CLIENT.get() {
+        return Ok(client.clone());
+    }
+    let client = reqwest::Client::builder()
         .connect_timeout(AGENT_CONNECT_TIMEOUT)
         .timeout(AGENT_REQUEST_TIMEOUT)
         .redirect(reqwest::redirect::Policy::none())
         .build()
-        .context("无法创建 Agent HTTP 客户端")
+        .context("无法创建 Agent HTTP 客户端")?;
+    Ok(SHARED_CLIENT.get_or_init(|| client).clone())
 }
 
 fn build_read_tool(session: Arc<Mutex<AgentSession>>) -> DynamicTool {

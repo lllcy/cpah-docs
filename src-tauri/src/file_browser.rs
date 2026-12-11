@@ -91,18 +91,7 @@ fn path_key(path: &Path) -> String {
 }
 
 fn is_link(metadata: &fs::Metadata) -> bool {
-    if metadata.file_type().is_symlink() {
-        return true;
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        // Junctions must not introduce cycles or escape the configured input root.
-        if metadata.is_dir() && metadata.file_attributes() & 0x400 != 0 {
-            return true;
-        }
-    }
-    false
+    crate::fs_guard::is_link_or_reparse_point(metadata)
 }
 
 fn relative_key(path: &Path) -> String {

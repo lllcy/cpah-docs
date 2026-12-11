@@ -195,7 +195,7 @@ export function SettingsView({ appVersion, theme, onThemeChange, mineruConfigure
             </div>
             <div className="grid grid-cols-3 gap-2">
               {themes.map(({ id, label, icon: Icon }) => (
-                <button key={id} type="button" onClick={() => onThemeChange(id)} className={cn("flex h-12 items-center justify-center gap-2 rounded-md border bg-background text-[11px] outline-none transition hover:bg-accent focus-visible:ring-2 focus-visible:ring-ring", theme === id && "border-primary/55 bg-primary/5 text-foreground ring-1 ring-primary/20")}>
+                <button key={id} type="button" aria-pressed={theme === id} onClick={() => onThemeChange(id)} className={cn("flex h-12 items-center justify-center gap-2 rounded-md border bg-background text-[11px] outline-none transition hover:bg-accent focus-visible:ring-2 focus-visible:ring-ring", theme === id && "border-primary/55 bg-primary/5 text-foreground ring-1 ring-primary/20")}>
                   <Icon className="size-3.5" />{label}
                 </button>
               ))}

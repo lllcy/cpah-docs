@@ -81,17 +81,20 @@ function formatGeneratedLicenseDocument(source: string) {
 
 export function HelpView({ hasProfiles, onStartSetup, onOpenFormats, onOpenSettings, onOpenConversionTasks, onOpenClassificationTasks, healthReport, appVersion, checkingHealth, copyingDiagnostics, onRunHealthCheck, onCopyDiagnostics, onLoadProjectLicense, onLoadThirdPartyLicenses }: HelpViewProps) {
   const [projectLicense, setProjectLicense] = useState<string | null>(null);
+  const [projectLicenseError, setProjectLicenseError] = useState<string | null>(null);
   const [thirdPartyLicenses, setThirdPartyLicenses] = useState<string | null>(null);
+  const [thirdPartyLicensesError, setThirdPartyLicensesError] = useState<string | null>(null);
   const [loadingProjectLicense, setLoadingProjectLicense] = useState(false);
   const [loadingThirdPartyLicenses, setLoadingThirdPartyLicenses] = useState(false);
 
   async function loadProjectLicense() {
     if (projectLicense !== null || loadingProjectLicense) return;
     setLoadingProjectLicense(true);
+    setProjectLicenseError(null);
     try {
       setProjectLicense(await onLoadProjectLicense());
     } catch (error) {
-      setProjectLicense(t("无法读取 CPAH Docs 许可证：{p0}", { p0: String(error) }));
+      setProjectLicenseError(t("无法读取 CPAH Docs 许可证：{p0}", { p0: String(error) }));
     } finally {
       setLoadingProjectLicense(false);
     }
@@ -100,10 +103,11 @@ export function HelpView({ hasProfiles, onStartSetup, onOpenFormats, onOpenSetti
   async function loadThirdPartyLicenses() {
     if (thirdPartyLicenses !== null || loadingThirdPartyLicenses) return;
     setLoadingThirdPartyLicenses(true);
+    setThirdPartyLicensesError(null);
     try {
       setThirdPartyLicenses(formatGeneratedLicenseDocument(await onLoadThirdPartyLicenses()));
     } catch (error) {
-      setThirdPartyLicenses(t("无法读取第三方许可证：{p0}", { p0: String(error) }));
+      setThirdPartyLicensesError(t("无法读取第三方许可证：{p0}", { p0: String(error) }));
     } finally {
       setLoadingThirdPartyLicenses(false);
     }
@@ -263,14 +267,14 @@ export function HelpView({ hasProfiles, onStartSetup, onOpenFormats, onOpenSetti
                   <span>{t("查看 CPAH Docs MIT 许可证")}</span>
                   <span className="ml-auto text-muted-foreground transition-transform group-open:rotate-45">＋</span>
                 </summary>
-                <pre className="mb-3 max-h-72 overflow-auto whitespace-pre-wrap break-words border bg-background p-3 text-[10px] leading-4 text-muted-foreground">{loadingProjectLicense ? t("正在读取…") : projectLicense}</pre>
+                <pre className="mb-3 max-h-72 overflow-auto whitespace-pre-wrap break-words border bg-background p-3 text-[10px] leading-4 text-muted-foreground">{loadingProjectLicense ? t("正在读取…") : (projectLicense ?? projectLicenseError)}</pre>
               </details>
               <details className="group" onToggle={(event) => { if (event.currentTarget.open) void loadThirdPartyLicenses(); }}>
                 <summary className="flex min-h-[44px] cursor-pointer list-none items-center gap-3 py-2.5 text-[11px] font-medium outline-none focus-visible:ring-2 focus-visible:ring-ring">
                   <span>{t("查看第三方软件许可与声明")}</span>
                   <span className="ml-auto text-muted-foreground transition-transform group-open:rotate-45">＋</span>
                 </summary>
-                <pre className="mb-3 max-h-72 overflow-auto whitespace-pre-wrap break-words border bg-background p-3 text-[10px] leading-4 text-muted-foreground">{loadingThirdPartyLicenses ? t("正在读取…") : thirdPartyLicenses}</pre>
+                <pre className="mb-3 max-h-72 overflow-auto whitespace-pre-wrap break-words border bg-background p-3 text-[10px] leading-4 text-muted-foreground">{loadingThirdPartyLicenses ? t("正在读取…") : (thirdPartyLicenses ?? thirdPartyLicensesError)}</pre>
               </details>
             </div>
           </div>

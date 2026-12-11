@@ -26,6 +26,16 @@ type Props = {
 
 type Session = { expanded: string[]; query: string; filter: FileFilter; scrollTop: number };
 const sessions = new Map<string, Session>();
+const MAX_SESSIONS = 32;
+function saveSession(key: string, session: Session) {
+  if (sessions.has(key)) sessions.delete(key);
+  sessions.set(key, session);
+  while (sessions.size > MAX_SESSIONS) {
+    const oldest = sessions.keys().next().value;
+    if (oldest !== undefined) sessions.delete(oldest);
+    else break;
+  }
+}
 const EMPTY: FileBrowserResult = { entries: [], directories: [], missingPaths: [], matchedCount: 0 };
 const ROW_HEIGHT = 36;
 // Coalesce obsolete searches while a previous disk scan is still in progress.
@@ -84,7 +94,7 @@ function FileDetails({ entry, profile, conversionPaused, classificationPaused, a
           <div><dt className="mb-1 text-muted-foreground">{t("源文件")}</dt><dd className="break-all leading-5">{path}</dd></div>
           <div><dt className="mb-1 text-muted-foreground">{t("大小 / 修改时间")}</dt><dd>{readableSize(entry.size)} · {entry.modifiedMs ? new Date(entry.modifiedMs).toLocaleString(getLocale(), { hour12: false }) : "—"}</dd></div>
           {task && <><div><dt className="mb-1 text-muted-foreground">{t("转换方式")}</dt><dd>{conversionEngineLabel(task)}</dd></div><div><dt className="mb-1 text-muted-foreground">{t("任务更新")}</dt><dd>{formatUpdatedAt(task.updatedAt)}</dd></div></>}
-          <div><dt className="mb-1 text-muted-foreground">{t("分类状态")}</dt><dd>{task?.tagStatus ? translate(translate(tagStatusMeta[task.tagStatus].label)) : t("尚未分类")}</dd></div>
+          <div><dt className="mb-1 text-muted-foreground">{t("分类状态")}</dt><dd>{task?.tagStatus ? translate(tagStatusMeta[task.tagStatus].label) : t("尚未分类")}</dd></div>
           <div><dt className="mb-1 text-muted-foreground">{t("输出文件")}</dt><dd className="break-all leading-5">{task?.outputPath ?? (entry.availability === "eligible" ? t("转换完成后生成 Markdown") : "—")}</dd></div>
           {task?.mineruTotalPages != null && <div><dt className="mb-1 text-muted-foreground">{t("解析进度")}</dt><dd>{task.mineruExtractedPages ?? 0} / {task.mineruTotalPages} {t("页")}</dd></div>}
         </dl>
@@ -97,7 +107,7 @@ function FileDetails({ entry, profile, conversionPaused, classificationPaused, a
           <span title={convertBlocked || t("优先转换此文件，结束后继续其他转换任务")}><Button className="w-full" size="sm" disabled={!!busy || !!convertBlocked} onClick={() => void runAction("convert")}>{busy === "convert" ? <LoaderCircle className="animate-spin" /> : <Play />}{convertLabel}</Button></span>
           <span title={classifyBlocked || t("优先分类此文件，结束后继续其他分类任务")}><Button className="w-full" variant="outline" size="sm" disabled={!!busy || !!classifyBlocked} onClick={() => void runAction("classify")}>{busy === "classify" ? <LoaderCircle className="animate-spin" /> : <Tags />}{classifyLabel}</Button></span>
         </div>
-        <p className="mt-2 text-[11px] leading-5 text-muted-foreground">{t("优先处理此文件，结束后继续同类任务。")}{(conversionPaused || classificationPaused) && t("点击会恢复对应队列。")}</p>
+        <p className="mt-2 text-[11px] leading-5 text-muted-foreground">{t("优先处理此文件，结束后继续同类任务。")}{(conversionPaused || classificationPaused) && `${getLocale() === "zh-CN" ? "" : " "}${t("点击会恢复对应队列。")}`}</p>
         {(convertBlocked || classifyBlocked) && <p className="mt-1 text-[11px] leading-5 text-muted-foreground">{convertBlocked || classifyBlocked}</p>}
         {actionError && <p role="alert" className="mt-2 break-words text-[11px] text-destructive">{actionError}</p>}
         <div className="mt-3 flex flex-wrap gap-2"><Button variant="outline" size="sm" disabled={!canOpen} onClick={() => onOpen(path)}><FileText />{t("原文件")}</Button><Button variant="outline" size="sm" onClick={() => onOpen(absoluteFilePath(profile.inputDir, parentPath(entry.relativePath)))}><FolderOpen />{t("文件夹")}</Button><Button variant="outline" size="sm" disabled={!entry.outputAvailable || !task?.outputPath} onClick={() => task?.outputPath && onOpen(task.outputPath)}><ArrowUpRight />{t("结果")}</Button></div>
@@ -144,11 +154,13 @@ export function DirectoryFiles({ profile, enabledExtensions, tasks, conversionPa
   const visibleRows = rows.slice(start, Math.max(start + 1, end));
   visiblePathsRef.current = visibleRows.flatMap((row) => row.entry?.kind !== "directory" && row.entry ? [row.path] : []);
   const selected = selectedPath ? data.entries.find((entry) => entry.relativePath === selectedPath) : undefined;
-  const focusablePath = rows.some((row) => row.entry && row.path === focusedPath) ? focusedPath : rows.find((row) => row.entry)?.path;
+  const focusablePath = visibleRows.some((row) => row.entry && row.path === focusedPath)
+    ? focusedPath
+    : visibleRows.find((row) => row.entry)?.path;
 
   useEffect(() => { const timer = window.setTimeout(() => setDebouncedQuery(query), 300); return () => window.clearTimeout(timer); }, [query]);
   useEffect(() => {
-    sessions.set(sessionKey, { expanded: [...expanded], query, filter, scrollTop });
+    saveSession(sessionKey, { expanded: [...expanded], query, filter, scrollTop });
   }, [sessionKey, expanded, query, filter, scrollTop]);
   useEffect(() => {
     const element = viewport.current;
@@ -190,6 +202,7 @@ export function DirectoryFiles({ profile, enabledExtensions, tasks, conversionPa
       busy = true;
       if (initialRead) { setLoading(true); setError(""); }
       else setRefreshing(true);
+      let latestEntries = dataRef.current.entries;
       try {
         if (isSearch && initialRead) {
           const search = async () => {
@@ -201,6 +214,7 @@ export function DirectoryFiles({ profile, enabledExtensions, tasks, conversionPa
           searchQueue = request;
           const result = await request;
           if (cancelled || !result) return;
+          latestEntries = result.entries;
           setData(result);
           setSearchExpanded(new Set(result.entries.filter((entry) => entry.kind === "directory").map((entry) => entry.relativePath)));
         } else if (isSearch) {
@@ -210,11 +224,27 @@ export function DirectoryFiles({ profile, enabledExtensions, tasks, conversionPa
             if (cancelled) return;
             const updated = new Map(updates.entries.map((entry) => [entry.relativePath, entry]));
             const missing = new Set(updates.missingPaths);
-            setData((current) => ({ ...current, entries: current.entries.filter((entry) => !missing.has(entry.relativePath)).map((entry) => updated.get(entry.relativePath) ?? entry), matchedCount: Math.max(0, current.matchedCount - missing.size) }));
+            const nextEntries = dataRef.current.entries
+              .filter((entry) => !missing.has(entry.relativePath))
+              .map((entry) => updated.get(entry.relativePath) ?? entry);
+            // Prune search ancestor directories that no longer have any file descendants.
+            const liveAncestors = new Set<string>();
+            for (const entry of nextEntries) {
+              if (entry.kind === "directory") continue;
+              let dir = parentPath(entry.relativePath);
+              while (dir) {
+                liveAncestors.add(dir);
+                dir = parentPath(dir);
+              }
+            }
+            const prunedEntries = nextEntries.filter((entry) => entry.kind !== "directory" || liveAncestors.has(entry.relativePath));
+            latestEntries = prunedEntries;
+            setData((current) => ({ ...current, entries: prunedEntries, matchedCount: Math.max(0, current.matchedCount - missing.size) }));
           }
         } else {
           const result = await list(directories, selectedRef.current ? [selectedRef.current] : []);
           if (cancelled) return;
+          latestEntries = result.entries;
           setData(result);
         }
         if (!cancelled) setError("");
@@ -224,7 +254,7 @@ export function DirectoryFiles({ profile, enabledExtensions, tasks, conversionPa
         busy = false;
         if (!cancelled) {
           setLoading(false); setRefreshing(false);
-          const active = dataRef.current.entries.some((entry) => entry.task && activeStatuses.includes(entry.task.status));
+          const active = latestEntries.some((entry) => entry.task && activeStatuses.includes(entry.task.status));
           timer = window.setTimeout(() => { if (document.visibilityState === "visible") void read(false); else scheduleHidden(); }, active ? 2000 : 8000);
         }
       }
@@ -283,14 +313,14 @@ export function DirectoryFiles({ profile, enabledExtensions, tasks, conversionPa
     </div>
     {(!profile.enabled || monitoringPaused) && <p className="shrink-0 border-b px-4 pb-2 text-[11px] text-muted-foreground">{!profile.enabled ? t("该目录已停用") : t("全部目录已暂停监听")}{t("，仍可浏览文件；新文件不会自动加入任务。")}</p>}
     {error && <div role="alert" className="shrink-0 border-b bg-destructive/5 px-4 py-2 text-[11px] text-destructive">{error} <button type="button" className="underline" onClick={() => setRefreshVersion((version) => version + 1)}>{t("重新读取")}</button></div>}
-    {issues.length > 0 && <details className="shrink-0 border-b px-4 py-2 text-[11px] text-destructive"><summary className="cursor-pointer">{issues.length} {t("个文件夹无法读取")}</summary><ul className="mt-1 max-h-24 overflow-y-auto">{issues.map((issue) => <li className="break-all" key={issue.relativePath}>{issue.relativePath || profile.inputDir}：{issue.error}</li>)}</ul></details>}
+    {issues.length > 0 && <details className="shrink-0 border-b px-4 py-2 text-[11px] text-destructive"><summary className="cursor-pointer">{issues.length} {t("个文件夹无法读取")}</summary><ul className="mt-1 max-h-24 overflow-y-auto">{issues.map((issue) => <li className="break-all" key={issue.relativePath}>{issue.relativePath || profile.inputDir}{getLocale() === "zh-CN" ? "：" : ": "}{issue.error ? translate(issue.error) : ""}</li>)}</ul></details>}
     <div className="grid shrink-0 grid-cols-[minmax(0,1fr)_120px] border-y bg-[var(--table-head)] px-4 py-2 text-[11px] text-muted-foreground"><span>{t("名称")}</span><span>{t("转换状态")}</span></div>
     <div ref={viewport} onScroll={(event) => setScrollTop(event.currentTarget.scrollTop)} className="min-h-0 flex-1 overflow-auto" role="tree" aria-label={t("{p0}文件树", { p0: profile.name })} aria-busy={loading}>
-      {loading && data.entries.length === 0 ? <div className="flex h-40 items-center justify-center gap-2 text-xs text-muted-foreground"><LoaderCircle className="size-4 animate-spin" />{isSearch ? t("正在搜索全部子目录…") : t("正在读取目录…")}</div> : rows.length === 0 ? <div className="px-5 py-14 text-center text-xs text-muted-foreground">{error || issues.length ? t("目录暂时无法读取") : isSearch ? t("没有匹配的文件") : t("这是一个空文件夹")}</div> : <div className={cn("relative min-w-0", loading && "opacity-60")} style={{ height: rows.length * ROW_HEIGHT }}>
+      {loading && data.entries.length === 0 ? <div role="presentation" className="flex h-40 items-center justify-center gap-2 text-xs text-muted-foreground"><LoaderCircle className="size-4 animate-spin" />{isSearch ? t("正在搜索全部子目录…") : t("正在读取目录…")}</div> : rows.length === 0 ? <div role="presentation" className="px-5 py-14 text-center text-xs text-muted-foreground">{error || issues.length ? t("目录暂时无法读取") : isSearch ? t("没有匹配的文件") : t("这是一个空文件夹")}</div> : <div role="none" className={cn("relative min-w-0", loading && "opacity-60")} style={{ height: rows.length * ROW_HEIGHT }}>
         {visibleRows.map((row, offset) => {
           const entry = row.entry;
           const style = { top: (start + offset) * ROW_HEIGHT, height: ROW_HEIGHT };
-          if (!entry) return <div key={row.key} className={cn("absolute left-0 right-0 flex items-center truncate pr-3 text-[11px]", row.error ? "text-destructive" : "text-muted-foreground")} style={{ ...style, paddingLeft: 16 + (row.depth - 1) * 16 }} title={row.message}>{row.message}</div>;
+          if (!entry) return <div role="presentation" key={row.key} className={cn("absolute left-0 right-0 flex items-center truncate pr-3 text-[11px]", row.error ? "text-destructive" : "text-muted-foreground")} style={{ ...style, paddingLeft: 16 + (row.depth - 1) * 16 }} title={row.message}>{row.message}</div>;
           const directory = entry.kind === "directory";
           const opened = directory && effectiveExpanded.has(entry.relativePath);
           const Icon = directory ? opened ? FolderOpen : Folder : entry.kind === "link" ? Link2 : FileText;

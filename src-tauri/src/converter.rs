@@ -88,6 +88,14 @@ fn extension(path: &Path) -> Option<&str> {
 }
 
 pub fn output_path(profile: &WatchProfile, source_path: &Path) -> Result<PathBuf> {
+    output_path_with_stem_counts(profile, source_path, None)
+}
+
+pub fn output_path_with_stem_counts(
+    profile: &WatchProfile,
+    source_path: &Path,
+    stem_counts: Option<&std::collections::HashMap<(PathBuf, String), usize>>,
+) -> Result<PathBuf> {
     let input_root = Path::new(&profile.input_dir);
     let relative = source_path
         .strip_prefix(input_root)
@@ -102,13 +110,24 @@ pub fn output_path(profile: &WatchProfile, source_path: &Path) -> Result<PathBuf
         .file_stem()
         .context("源文件缺少文件名")?
         .to_string_lossy();
+    let has_collision = if is_markdown(source_path) {
+        false
+    } else if let Some(counts) = stem_counts {
+        source_path.parent().is_some_and(|parent| {
+            counts
+                .get(&(parent.to_path_buf(), file_stem.to_ascii_lowercase()))
+                .is_some_and(|count| *count > 1)
+        })
+    } else {
+        has_stem_collision(source_path)?
+    };
     let output_name = if is_markdown(source_path) {
         relative
             .file_name()
             .context("Markdown 文件缺少文件名")?
             .to_string_lossy()
             .to_string()
-    } else if has_stem_collision(source_path)? {
+    } else if has_collision {
         let file_name = relative
             .file_name()
             .context("源文件缺少文件名")?
@@ -191,6 +210,15 @@ pub fn write_artifact(
     let temporary_asset_dir =
         output_parent.join(format!(".{asset_dir_name}.tmp-{}", Uuid::new_v4().simple()));
     ensure_output_is_safe(profile, &temporary_asset_dir)?;
+    struct TempDirCleanup(PathBuf);
+    impl Drop for TempDirCleanup {
+        fn drop(&mut self) {
+            if self.0.exists() {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+    }
+    let _temp_cleanup = TempDirCleanup(temporary_asset_dir.clone());
     let mut markdown = artifact.markdown;
 
     if !artifact.assets.is_empty() {
@@ -536,8 +564,16 @@ fn write_staged_markdown_body(
             continue;
         }
         let mut rewritten = std::mem::take(&mut line);
-        for (original, safe) in asset_mappings {
-            rewritten = rewrite_asset_reference(rewritten, original, safe, asset_dir_name);
+        if !asset_mappings.is_empty()
+            && (rewritten.contains("](")
+                || rewritten.contains("src=")
+                || rewritten.contains("href=")
+                || rewritten.contains("SRC=")
+                || rewritten.contains("HREF="))
+        {
+            for (original, safe) in asset_mappings {
+                rewritten = rewrite_asset_reference(rewritten, original, safe, asset_dir_name);
+            }
         }
         output.write_all(rewritten.as_bytes())?;
     }

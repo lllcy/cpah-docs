@@ -204,9 +204,13 @@ export function DirectoriesView({ profiles, persistedProfiles, selectedId, onSel
 
   async function previewTagging() {
     if (!selected) return;
+    const targetId = selected.id;
     setCheckingImpact(true);
     try {
-      setImpact(await onPreviewTagging(selected.id, selected.tagging));
+      const result = await onPreviewTagging(targetId, selected.tagging);
+      if (selectedIdRef.current === targetId) setImpact(result);
+    } catch {
+      // Error notice is already surfaced by App.
     } finally {
       setCheckingImpact(false);
     }
@@ -214,10 +218,13 @@ export function DirectoriesView({ profiles, persistedProfiles, selectedId, onSel
 
   async function applyTagging(processExisting: boolean) {
     if (!selected) return;
+    const targetId = selected.id;
     setApplyingTags(true);
     try {
-      await onApplyTagging(selected.id, selected.tagging, processExisting);
-      setImpact(null);
+      await onApplyTagging(targetId, selected.tagging, processExisting);
+      if (selectedIdRef.current === targetId) setImpact(null);
+    } catch {
+      // Error notice is already surfaced by App.
     } finally {
       setApplyingTags(false);
     }
@@ -254,7 +261,7 @@ export function DirectoriesView({ profiles, persistedProfiles, selectedId, onSel
             const listening = persisted && profile.enabled && !monitoringPaused;
             const watchLabel = !persisted ? t("待保存") : !profile.enabled ? t("已停用") : monitoringPaused ? t("已暂停（全部）") : t("监听中");
             return (
-            <button key={profile.id} type="button" onClick={() => onSelectedIdChange(profile.id)} className={cn("mb-0.5 flex min-h-12 w-full items-center gap-2.5 rounded-md px-2.5 text-left outline-none transition-colors focus-visible:ring-2 focus-visible:ring-ring", selectedId === profile.id ? "bg-[var(--selection)] shadow-[inset_0_0_0_1px_color-mix(in_srgb,var(--border)_60%,transparent)]" : "hover:bg-accent") }>
+            <button key={profile.id} type="button" aria-current={selectedId === profile.id ? "true" : undefined} onClick={() => onSelectedIdChange(profile.id)} className={cn("mb-0.5 flex min-h-12 w-full items-center gap-2.5 rounded-md px-2.5 text-left outline-none transition-colors focus-visible:ring-2 focus-visible:ring-ring", selectedId === profile.id ? "bg-[var(--selection)] shadow-[inset_0_0_0_1px_color-mix(in_srgb,var(--border)_60%,transparent)]" : "hover:bg-accent") }>
               <span aria-hidden="true" className={cn("size-1.5 shrink-0 rounded-full", !persisted ? "bg-amber-500" : listening ? "bg-success" : "bg-muted-foreground/45")} />
               <span className="min-w-0 flex-1">
                 <span className="flex items-center gap-1.5"><span className="min-w-0 flex-1 truncate text-xs font-medium">{profile.name}</span><span className={cn("shrink-0 text-[9px]", !persisted ? "text-amber-600 dark:text-amber-400" : listening ? "text-success" : "text-muted-foreground")}>{watchLabel}</span></span>
@@ -272,13 +279,13 @@ export function DirectoriesView({ profiles, persistedProfiles, selectedId, onSel
             <p className="flex items-center gap-2 truncate text-xs font-semibold"><FolderInput className="size-3.5 shrink-0 text-primary" />{selected.name}</p>
             <p className="mt-1 truncate text-[11px] text-muted-foreground" title={tab === "files" ? persistedSelected?.inputDir : selected.inputDir}>{tab === "files" ? persistedSelected?.inputDir : selected.inputDir || t("尚未选择输入目录")}</p>
             <div role="tablist" aria-label={t("监控目录内容")} className="mt-3 flex gap-6">
-              {([{ id: "files", label: t("文件") }, { id: "settings", label: t("目录设置") }] as const).map((item) => <button key={item.id} id={`directory-${item.id}-tab`} role="tab" aria-selected={tab === item.id} aria-controls={`directory-${item.id}-panel`} disabled={item.id === "files" && !persistedSelected} type="button" onClick={() => setTabs((current) => ({ ...current, [selected.id]: item.id }))} className={cn("border-b-2 border-transparent pb-2 text-[11px] outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-40", tab === item.id ? "border-primary font-medium text-primary" : "text-muted-foreground")}>{translate(item.label)}</button>)}
+              {([{ id: "files", label: t("文件") }, { id: "settings", label: t("目录设置") }] as const).map((item) => <button key={item.id} id={`directory-${item.id}-tab`} role="tab" aria-selected={tab === item.id} aria-controls={`directory-${item.id}-panel`} disabled={item.id === "files" && !persistedSelected} type="button" onClick={() => setTabs((current) => ({ ...current, [selected.id]: item.id }))} className={cn("border-b-2 border-transparent pb-2 text-[11px] outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-40", tab === item.id ? "border-primary font-medium text-primary" : "text-muted-foreground")}>{item.label}</button>)}
             </div>
           </div>}
           {selected && tab === "files" && persistedSelected ? <div role="tabpanel" id="directory-files-panel" aria-labelledby="directory-files-tab" className="flex min-h-0 flex-1 flex-col">
             {selected.inputDir !== persistedSelected.inputDir && <p className="shrink-0 border-b px-4 py-2 text-[11px] text-muted-foreground">{t("路径更改尚未保存，当前显示已保存目录中的文件。")}</p>}
             <DirectoryFiles key={`${persistedSelected.id}:${persistedSelected.inputDir}:${persistedSelected.outputDir}`} profile={persistedSelected} enabledExtensions={enabledExtensions} tasks={tasks} conversionPaused={conversionPaused} monitoringPaused={monitoringPaused} classificationPaused={classificationPaused} agentConfigured={agentConfigured} onOpen={onOpenDirectory} onFileAction={onFileAction} />
-          </div> : <div role="tabpanel" id="directory-settings-panel" aria-labelledby="directory-settings-tab" className="min-h-0 flex-1 overflow-y-auto">
+          </div> : <div role={selected ? "tabpanel" : undefined} id={selected ? "directory-settings-panel" : undefined} aria-labelledby={selected ? "directory-settings-tab" : undefined} className="min-h-0 flex-1 overflow-y-auto">
           {selected ? (
             <div className="mx-auto max-w-[720px] px-6 py-6 max-[900px]:px-4">
               <div className="mb-6 flex items-start gap-4 border-b pb-5">
@@ -310,18 +317,18 @@ export function DirectoriesView({ profiles, persistedProfiles, selectedId, onSel
 
               <div className="space-y-5">
                 <div>
-                  <label className="mb-1.5 block text-[10px] font-medium text-muted-foreground">{t("① 监控目录（原始文档）")}</label>
+                  <label htmlFor={`input-dir-${selected.id}`} className="mb-1.5 block text-[10px] font-medium text-muted-foreground">{t("① 监控目录（原始文档）")}</label>
                   <div className="flex gap-2">
-                    <div className="relative min-w-0 flex-1"><FolderInput className="absolute left-2.5 top-2 size-3.5 text-muted-foreground" /><Input value={selected.inputDir} onChange={(event) => onPatch(selected.id, { inputDir: event.target.value })} className="pl-8" placeholder={t("选择需要自动转换的目录")} /></div>
+                    <div className="relative min-w-0 flex-1"><FolderInput className="absolute left-2.5 top-2 size-3.5 text-muted-foreground" /><Input id={`input-dir-${selected.id}`} value={selected.inputDir} onChange={(event) => onPatch(selected.id, { inputDir: event.target.value })} className="pl-8" placeholder={t("选择需要自动转换的目录")} /></div>
                     <Button variant="outline" onClick={() => onChooseDirectory(selected.id, "inputDir")}>{t("选择")}</Button>
                   </div>
                   <p className="mt-1.5 text-[10px] leading-4 text-muted-foreground">{t("会递归监控此目录中的受支持文档与子目录。")}</p>
                 </div>
 
                 <div>
-                  <label className="mb-1.5 block text-[10px] font-medium text-muted-foreground">{t("② 输出目录（Markdown）")}</label>
+                  <label htmlFor={`output-dir-${selected.id}`} className="mb-1.5 block text-[10px] font-medium text-muted-foreground">{t("② 输出目录（Markdown）")}</label>
                   <div className="flex gap-2">
-                    <div className="relative min-w-0 flex-1"><FolderOutput className="absolute left-2.5 top-2 size-3.5 text-muted-foreground" /><Input value={selected.outputDir} onChange={(event) => onPatch(selected.id, { outputDir: event.target.value })} className="pl-8" placeholder={t("选择 Markdown 输出目录")} /></div>
+                    <div className="relative min-w-0 flex-1"><FolderOutput className="absolute left-2.5 top-2 size-3.5 text-muted-foreground" /><Input id={`output-dir-${selected.id}`} value={selected.outputDir} onChange={(event) => onPatch(selected.id, { outputDir: event.target.value })} className="pl-8" placeholder={t("选择 Markdown 输出目录")} /></div>
                     <Button variant="outline" onClick={() => onChooseDirectory(selected.id, "outputDir")}>{t("选择")}</Button>
                     <IconAction label={t("打开输出目录")} variant="outline" disabled={!selected.outputDir} onClick={() => selected.outputDir && onOpenDirectory(selected.outputDir)}><ArrowUpRight /></IconAction>
                   </div>
@@ -354,15 +361,15 @@ export function DirectoriesView({ profiles, persistedProfiles, selectedId, onSel
                     <div className="mt-4 space-y-3">
                       {selected.tagging.enabled && !agentConfigured && <div className="flex items-center gap-2 rounded-md border border-amber-500/30 bg-amber-500/5 px-3 py-2 text-[10px] text-amber-700 dark:text-amber-300"><Bot className="size-3.5" /><span>{t("分类规则可以先保存；开始分类前需要配置 Agent 模型。")}</span><Button className="ml-auto h-6 px-2 text-[10px]" variant="ghost" size="sm" onClick={onOpenSettings}>{t("前往设置")}</Button></div>}
                       {selected.tagging.enabled && <div>
-                        <label className="mb-1.5 block text-[10px] font-medium text-muted-foreground">{t("分类模式")}</label>
-                        <select value={selected.tagging.selectionMode} onChange={(event) => patchTagging({ selectionMode: event.target.value as TaggingConfig["selectionMode"] })} className="h-8 w-full max-w-sm rounded-md border border-input bg-card px-2.5 text-xs outline-none focus:border-ring focus:ring-2 focus:ring-ring/20"><option value="single">{t("单分类 · 每篇只选择一个类别")}</option><option value="multiple">{t("多分类 · 每篇可选择多个类别")}</option></select>
+                        <label htmlFor={`selection-mode-${selected.id}`} className="mb-1.5 block text-[10px] font-medium text-muted-foreground">{t("分类模式")}</label>
+                        <select id={`selection-mode-${selected.id}`} value={selected.tagging.selectionMode} onChange={(event) => patchTagging({ selectionMode: event.target.value as TaggingConfig["selectionMode"] })} className="h-8 w-full max-w-sm rounded-md border border-input bg-card px-2.5 text-xs outline-none focus:border-ring focus:ring-2 focus:ring-ring/20"><option value="single">{t("单分类 · 每篇只选择一个类别")}</option><option value="multiple">{t("多分类 · 每篇可选择多个类别")}</option></select>
                       </div>}
                       <div className="pt-1"><p className="text-[10px] font-medium text-muted-foreground">{t("候选类别")}</p><p className="mt-1 text-[10px] leading-4 text-muted-foreground">{t("Agent 只能从这里选择；没有适合类别时自动使用“未分类”。")}</p></div>
                       {selected.tagging.labels.map((label, index) => (
                         <div key={label.id} className="rounded-md border bg-background p-3">
                           <div className="grid grid-cols-[minmax(130px,0.7fr)_minmax(220px,1.3fr)_auto] gap-2 max-[820px]:grid-cols-1">
-                            <Input value={label.name} onChange={(event) => patchCategoryLabel(label.id, { name: event.target.value })} placeholder={t("类别名称，如培训材料")} />
-                            <Input value={label.description} onChange={(event) => patchCategoryLabel(label.id, { description: event.target.value })} placeholder={t("判断说明（可选），如课程、讲义和培训案例")} />
+                            <Input aria-label={t("类别名称")} value={label.name} onChange={(event) => patchCategoryLabel(label.id, { name: event.target.value })} placeholder={t("类别名称，如培训材料")} />
+                            <Input aria-label={t("判断说明")} value={label.description} onChange={(event) => patchCategoryLabel(label.id, { description: event.target.value })} placeholder={t("判断说明（可选），如课程、讲义和培训案例")} />
                             <div className="flex gap-1">
                               <IconAction label={t("上移类别")} size="icon-sm" variant="outline" disabled={index === 0} onClick={() => moveCategoryLabel(index, -1)}><ArrowUp /></IconAction>
                               <IconAction label={t("下移类别")} size="icon-sm" variant="outline" disabled={index === selected.tagging.labels.length - 1} onClick={() => moveCategoryLabel(index, 1)}><ArrowDown /></IconAction>

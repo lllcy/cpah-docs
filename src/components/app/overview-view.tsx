@@ -27,7 +27,7 @@ export function OverviewView({ tasks, tagJobs, taskTotal, profiles, persistedPro
   const enabledProfiles = persistedProfiles.filter((profile) => profile.enabled);
   const classificationProfiles = enabledProfiles.filter((profile) => profile.tagging.enabled && profile.tagging.labels.length > 0);
   const pendingConversion = tasks.filter((task) => pendingStatuses.includes(task.status)).length;
-  const pendingClassification = tagJobs.filter((job) => ["queued", "failed", "outdated", "cancelled"].includes(job.status)).length;
+  const pendingClassification = tagJobs.filter((job) => job.status === "queued").length;
   const services = [
     {
       label: t("目录监听"),

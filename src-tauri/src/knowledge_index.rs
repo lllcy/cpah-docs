@@ -1,4 +1,5 @@
 use crate::atomic_file::write_atomic;
+use crate::fs_guard::{is_path_link_or_reparse, is_walkdir_link_or_reparse};
 use crate::locale::Language;
 use crate::models::WatchProfile;
 use anyhow::{Context, Result};
@@ -36,7 +37,7 @@ pub fn rebuild_profile_index(profile: &WatchProfile, language: Language) -> Resu
     for directory in &ordered {
         let managed =
             render_directory_index(profile, &documents, &directories, directory, language);
-        update_index_file(&root.join(directory).join(INDEX_FILE_NAME), &managed)?;
+        update_index_file(&root, &root.join(directory).join(INDEX_FILE_NAME), &managed)?;
     }
     clean_stale_indexes(&root, &directories)?;
     Ok(())
@@ -51,9 +52,13 @@ pub fn is_profile_index(profile: &WatchProfile, path: &Path) -> bool {
 
 fn discover_documents(root: &Path, language: Language) -> Result<Vec<IndexedDocument>> {
     let mut documents = Vec::new();
-    for entry in WalkDir::new(root).follow_links(false) {
+    for entry in WalkDir::new(root)
+        .follow_links(false)
+        .into_iter()
+        .filter_entry(|entry| entry.depth() == 0 || !is_walkdir_link_or_reparse(entry))
+    {
         let entry = entry?;
-        if entry.file_type().is_symlink() || !entry.file_type().is_file() {
+        if is_walkdir_link_or_reparse(&entry) || !entry.file_type().is_file() {
             continue;
         }
         let path = entry.path();
@@ -361,11 +366,26 @@ fn render_document_link(
     ));
 }
 
-fn update_index_file(path: &Path, managed: &str) -> Result<()> {
-    let current = if path.exists() {
-        Some(fs::read(path).with_context(|| format!("无法读取索引：{}", path.display()))?)
-    } else {
-        None
+fn update_index_file(root: &Path, path: &Path, managed: &str) -> Result<()> {
+    if is_path_link_or_reparse(path) {
+        return Ok(());
+    }
+    if let Some(parent) = path.parent() {
+        let canonical_parent = dunce::canonicalize(parent)
+            .with_context(|| format!("无法读取索引目录：{}", parent.display()))?;
+        if !canonical_parent.starts_with(root) {
+            anyhow::bail!("索引路径不在输出目录范围内：{}", path.display());
+        }
+    }
+    let current = match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.file_type().is_file() => {
+            Some(fs::read(path).with_context(|| format!("无法读取索引：{}", path.display()))?)
+        }
+        Ok(_) => return Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => {
+            return Err(error).with_context(|| format!("无法检查索引：{}", path.display()));
+        }
     };
     let updated = merge_managed_index(current.as_deref(), managed)?;
     if current.as_deref() != Some(updated.as_slice()) {
@@ -378,11 +398,25 @@ fn clean_stale_indexes(root: &Path, desired: &BTreeSet<PathBuf>) -> Result<()> {
     let candidates = WalkDir::new(root)
         .follow_links(false)
         .into_iter()
+        .filter_entry(|entry| entry.depth() == 0 || !is_walkdir_link_or_reparse(entry))
         .filter_map(std::result::Result::ok)
-        .filter(|entry| entry.file_type().is_file() && is_index_name(entry.path()))
+        .filter(|entry| {
+            !is_walkdir_link_or_reparse(entry)
+                && entry.file_type().is_file()
+                && is_index_name(entry.path())
+        })
         .map(|entry| entry.into_path())
         .collect::<Vec<_>>();
     for path in candidates {
+        if is_path_link_or_reparse(&path) {
+            continue;
+        }
+        let Ok(canonical_path) = dunce::canonicalize(&path) else {
+            continue;
+        };
+        if !canonical_path.starts_with(root) {
+            continue;
+        }
         let relative_directory = path
             .parent()
             .and_then(|parent| parent.strip_prefix(root).ok())
@@ -406,6 +440,18 @@ fn clean_stale_indexes(root: &Path, desired: &BTreeSet<PathBuf>) -> Result<()> {
     Ok(())
 }
 
+fn utf8_prefix(bytes: &[u8]) -> Option<&str> {
+    match std::str::from_utf8(bytes) {
+        Ok(text) => Some(text),
+        // Truncating at MAX_FRONTMATTER_BYTES can split a multi-byte UTF-8 character
+        // near the end of the buffer even when the leading frontmatter is valid UTF-8.
+        Err(error) if error.error_len().is_none() => {
+            std::str::from_utf8(&bytes[..error.valid_up_to()]).ok()
+        }
+        Err(_) => None,
+    }
+}
+
 fn read_categories(path: &Path) -> Vec<String> {
     let Ok(file) = fs::File::open(path) else {
         return Vec::new();
@@ -419,7 +465,7 @@ fn read_categories(path: &Path) -> Vec<String> {
         return Vec::new();
     }
     let bytes = content_without_bom(&bytes);
-    let Ok(text) = std::str::from_utf8(bytes) else {
+    let Some(text) = utf8_prefix(bytes) else {
         return Vec::new();
     };
     let Some(yaml) = frontmatter_yaml(text) else {
@@ -800,6 +846,32 @@ mod tests {
         let existing = format!("用户内容\n{MANAGED_START}\n未结束");
         let error = merge_managed_index(Some(existing.as_bytes()), "new").unwrap_err();
         assert!(error.to_string().contains("托管标记不完整"));
+    }
+
+    #[test]
+    fn large_chinese_markdown_retains_categories_across_frontmatter_read_boundary() {
+        let temporary = tempfile::tempdir().unwrap();
+        let profile = profile(temporary.path());
+        let output = Path::new(&profile.output_dir);
+        fs::create_dir_all(output).unwrap();
+        let mut content = String::from("---\ncpah_categories:\n  - 审计底稿\n---\n");
+        // Pad with 1-byte and 3-byte Chinese text so byte 262,144 lands mid-UTF-8 character.
+        while content.len() < 262_143 {
+            content.push_str("中文内容");
+        }
+        if content.len() % 3 == 0 {
+            content.push('a');
+        }
+        content.push_str("中文结尾测试数据");
+        let path = output.join("超长报告.md");
+        fs::write(&path, content.as_bytes()).unwrap();
+        assert!(fs::metadata(&path).unwrap().len() > MAX_FRONTMATTER_BYTES);
+
+        assert_eq!(read_categories(&path), vec!["审计底稿".to_string()]);
+        rebuild_profile_index(&profile, Language::Chinese).unwrap();
+        let index = fs::read_to_string(output.join(INDEX_FILE_NAME)).unwrap();
+        assert!(index.contains("审计底稿"));
+        assert!(!index.contains("待分类文档"));
     }
 
     #[test]

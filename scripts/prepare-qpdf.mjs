@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { readZip, writeZip } from "./qpdf-archive.mjs";
@@ -30,13 +30,20 @@ for (const target of targets) {
     } catch (error) {
       // curl also supports proxy configurations that Node fetch may not inherit.
       const result = spawnSync(process.platform === "win32" ? "curl.exe" : "curl", [
-        "--fail", "--location", "--silent", "--show-error", "--retry", "2",
+        "--fail", "--location", "--proto", "=https", "--proto-redir", "=https",
+        "--silent", "--show-error", "--retry", "2",
         "--connect-timeout", "20", "--max-time", "180", "--output", `${cached}.tmp`, url,
       ], { stdio: "inherit" });
-      if (result.error || result.status !== 0) throw new Error("QPDF download failed", { cause: error });
+      if (result.error || result.status !== 0) {
+        rmSync(`${cached}.tmp`, { force: true });
+        throw new Error("QPDF download failed", { cause: error });
+      }
       bytes = readFileSync(`${cached}.tmp`);
     }
-    if (digest(bytes) !== specification.sha256) throw new Error("QPDF download SHA256 mismatch");
+    if (digest(bytes) !== specification.sha256) {
+      rmSync(`${cached}.tmp`, { force: true });
+      throw new Error("QPDF download SHA256 mismatch");
+    }
     writeFileSync(`${cached}.tmp`, bytes);
     renameSync(`${cached}.tmp`, cached);
   }
@@ -50,7 +57,10 @@ for (const target of targets) {
     const relative = name.slice(prefix.length);
     if (/^bin\/qpdf(?:\.exe)?$/.test(relative) || /^bin\/[^/]+\.dll$/i.test(relative) || /^lib\/[^/]+(?:\.dylib|\.so(?:\.\d+)*)$/.test(relative)) files.set(relative, bytes);
   }
-  for (const name of ["LICENSE-QPDF.txt", "LICENSE-MSVC.txt", "THIRD_PARTY_NOTICES.md"]) files.set(name, readFileSync(join(resources, name)));
+  const noticeFiles = target.startsWith("windows-")
+    ? ["LICENSE-QPDF.txt", "LICENSE-MSVC.txt", "THIRD_PARTY_NOTICES.md"]
+    : ["LICENSE-QPDF.txt", "THIRD_PARTY_NOTICES.md"];
+  for (const name of noticeFiles) files.set(name, readFileSync(join(resources, name)));
   const payload = writeZip(files);
   if (!existsSync(output) || digest(readFileSync(output)) !== digest(payload)) {
     writeFileSync(`${output}.tmp`, payload);

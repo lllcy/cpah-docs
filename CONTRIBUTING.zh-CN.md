@@ -18,6 +18,7 @@ npm run tauri dev
 ```shell
 npm run build
 npm test
+npm run prepare:qpdf
 cargo fmt --manifest-path src-tauri/Cargo.toml --all -- --check
 cargo test --manifest-path src-tauri/Cargo.toml --all-targets
 cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
@@ -36,4 +37,4 @@ cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
 
 ## 报告安全问题
 
-安全漏洞不要发布到公开 Issue，请按照 [SECURITY.md](SECURITY.md) 私下报告。
+安全漏洞不要发布到公开 Issue，请按照 [SECURITY.zh-CN.md](SECURITY.zh-CN.md) 私下报告。

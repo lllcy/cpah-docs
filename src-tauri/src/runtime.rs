@@ -565,8 +565,8 @@ async fn scan_all(
         .await
         .context("目录扫描任务执行失败")
         .and_then(|result| result);
-        let paths = match discovered {
-            Ok(paths) => paths,
+        let (paths, stem_counts) = match discovered {
+            Ok(result) => result,
             Err(error) => {
                 tracing::warn!(profile_id = %profile.id, input_root = %profile.input_dir, error = %format!("{error:#}"), "source profile scan failed; continuing other profiles");
                 continue;
@@ -575,13 +575,14 @@ async fn scan_all(
         // Queue each successful profile before scanning the next one. A missing
         // or unreadable root must not discard another profile's discovered files.
         for path in paths {
-            schedule_path(
+            schedule_path_with_stems(
                 state,
                 mineru,
                 active,
                 semaphore,
                 path,
                 ScheduleRequest::Normal,
+                Some(&stem_counts),
             )
             .await;
         }
@@ -600,7 +601,7 @@ async fn handle_path(
     let Ok(metadata) = std::fs::symlink_metadata(&path) else {
         return Ok(());
     };
-    if metadata.file_type().is_symlink() {
+    if crate::fs_guard::is_link_or_reparse_point(&metadata) {
         return Ok(());
     }
     if metadata.is_dir() {
@@ -625,19 +626,30 @@ async fn handle_path(
         let enabled_extensions = settings.enabled_extensions;
         let excluded = relocating_directories(active).await;
         let root = path.clone();
-        let paths = tokio::task::spawn_blocking(move || {
+        let (paths, stem_counts) = tokio::task::spawn_blocking(move || {
             let _write_permit = write_permit;
             scan_profile_tree(&profile_for_scan, &root, &enabled_extensions, &excluded)
         })
         .await??;
         for source in paths {
-            schedule_path(state, mineru, active, semaphore, source, request).await;
+            schedule_path_with_stems(
+                state,
+                mineru,
+                active,
+                semaphore,
+                source,
+                request,
+                Some(&stem_counts),
+            )
+            .await;
         }
         return Ok(());
     }
     schedule_path(state, mineru, active, semaphore, path, request).await;
     Ok(())
 }
+
+type StemCountMap = std::collections::HashMap<(PathBuf, String), usize>;
 
 async fn relocating_directories(active: &SharedActivePaths) -> Vec<PathBuf> {
     active
@@ -654,11 +666,11 @@ fn scan_profile_tree(
     root: &Path,
     enabled_extensions: &[String],
     excluded: &[PathBuf],
-) -> Result<Vec<PathBuf>> {
+) -> Result<(Vec<PathBuf>, StemCountMap)> {
     let metadata = std::fs::symlink_metadata(root)
         .with_context(|| format!("无法读取监控目录：{}", root.display()))?;
-    if !metadata.is_dir() || metadata.file_type().is_symlink() {
-        return Ok(Vec::new());
+    if !metadata.is_dir() || crate::fs_guard::is_link_or_reparse_point(&metadata) {
+        return Ok((Vec::new(), StemCountMap::new()));
     }
     let root = dunce::canonicalize(root)?;
     let input_root = Path::new(&profile.input_dir);
@@ -667,22 +679,36 @@ fn scan_profile_tree(
     }
 
     let mut files = Vec::new();
+    let mut stem_counts = StemCountMap::new();
     for entry in WalkDir::new(&root)
         .follow_links(false)
         .into_iter()
-        .filter_entry(|entry| !excluded.iter().any(|path| entry.path().starts_with(path)))
+        .filter_entry(|entry| {
+            (entry.depth() == 0 || !crate::fs_guard::is_walkdir_link_or_reparse(entry))
+                && !excluded.iter().any(|path| entry.path().starts_with(path))
+        })
     {
         let entry = entry?;
+        if crate::fs_guard::is_walkdir_link_or_reparse(&entry) {
+            continue;
+        }
         if entry.file_type().is_dir() {
             mirror_source_directory(profile, entry.path())?;
-        } else if entry.file_type().is_file()
-            && is_supported(entry.path())
-            && is_enabled(entry.path(), enabled_extensions)
-        {
-            files.push(entry.into_path());
+        } else if entry.file_type().is_file() && is_supported(entry.path()) {
+            if let (Some(parent), Some(stem)) = (entry.path().parent(), entry.path().file_stem()) {
+                *stem_counts
+                    .entry((
+                        parent.to_path_buf(),
+                        stem.to_string_lossy().to_ascii_lowercase(),
+                    ))
+                    .or_insert(0) += 1;
+            }
+            if is_enabled(entry.path(), enabled_extensions) {
+                files.push(entry.into_path());
+            }
         }
     }
-    Ok(files)
+    Ok((files, stem_counts))
 }
 
 fn mirror_source_directory(profile: &WatchProfile, source: &Path) -> Result<PathBuf> {
@@ -725,10 +751,22 @@ async fn schedule_path(
     path: PathBuf,
     request: ScheduleRequest,
 ) {
+    schedule_path_with_stems(state, mineru, active, semaphore, path, request, None).await;
+}
+
+async fn schedule_path_with_stems(
+    state: &AppState,
+    mineru: &MinerUClient,
+    active: &SharedActivePaths,
+    semaphore: &Arc<Semaphore>,
+    path: PathBuf,
+    request: ScheduleRequest,
+    stem_counts: Option<&StemCountMap>,
+) {
     let Ok(metadata) = std::fs::symlink_metadata(&path) else {
         return;
     };
-    if !metadata.file_type().is_file() || metadata.file_type().is_symlink() {
+    if !metadata.file_type().is_file() || crate::fs_guard::is_link_or_reparse_point(&metadata) {
         return;
     }
     let Ok(path) = dunce::canonicalize(path) else {
@@ -775,7 +813,8 @@ async fn schedule_path(
         dispatch_pending(state, key, pending);
         return;
     };
-    let output = match output_path(&profile, &path) {
+    let output = match crate::converter::output_path_with_stem_counts(&profile, &path, stem_counts)
+    {
         Ok(output) => output,
         Err(error) => {
             let pending = active.lock().await.finish(&key);
@@ -832,7 +871,7 @@ async fn schedule_path(
         }
     };
     let queued_task_id = queued_task.id;
-    let defer_pdf_permit = is_pdf(&path);
+    let defer_local_permit = is_pdf(&path) || engine == ConversionEngine::Mineru;
     if state.is_paused() || !state.conversion_priority.allows(&queued_task_id) {
         let pending = active.lock().await.finish(&key);
         dispatch_pending(state, key, pending);
@@ -848,7 +887,7 @@ async fn schedule_path(
             result = async {
             let _operation_permit = control.write_permit().await?;
             let part_semaphore = semaphore.clone();
-            let _permit = if defer_pdf_permit {
+            let _permit = if defer_local_permit {
                 None
             } else {
                 Some(semaphore.acquire_owned().await?)
@@ -1210,11 +1249,7 @@ async fn run_mineru(
         drop(planning);
     }
 
-    let _direct_pdf_permit = if is_pdf {
-        Some(semaphore.clone().acquire_owned().await?)
-    } else {
-        None
-    };
+    let _cloud_permit = mineru.cloud_semaphore().acquire_owned().await?;
     if state.is_paused() || !state.conversion_priority.allows(&task.id) {
         return Ok(false);
     }
@@ -1325,12 +1360,11 @@ async fn schedule_resumed_mineru_part(
     semaphore: &Arc<Semaphore>,
     part: MinerUPartRecord,
 ) -> Result<()> {
-    if !state.conversion_priority.allows(&part.parent_task_id) {
+    if !state.conversion_priority.allows(&part.parent_task_id)
+        || !state.storage.claim_resumed_mineru_part(&part.id)?
+    {
         return Ok(());
     }
-    state
-        .storage
-        .set_mineru_part_status(&part.id, JobStatus::Processing, None)?;
     spawn_mineru_part(state, mineru, semaphore, part, true)?;
     Ok(())
 }
@@ -1338,7 +1372,7 @@ async fn schedule_resumed_mineru_part(
 fn spawn_mineru_part(
     state: &AppState,
     mineru: &MinerUClient,
-    semaphore: &Arc<Semaphore>,
+    _semaphore: &Arc<Semaphore>,
     part: MinerUPartRecord,
     resume_existing: bool,
 ) -> Result<()> {
@@ -1350,13 +1384,12 @@ fn spawn_mineru_part(
     };
     let state = state.clone();
     let mineru = mineru.clone();
-    let semaphore = semaphore.clone();
     tauri::async_runtime::spawn(async move {
         let result = tokio::select! {
             _ = control.cancelled() => Err(ProfileCancelled.into()),
             result = async {
             let _operation_permit = control.write_permit().await?;
-            let _permit = semaphore.acquire_owned().await?;
+            let _permit = mineru.cloud_semaphore().acquire_owned().await?;
             if state.storage.get_mineru_part(&part.id)?.is_none() {
                 return Ok(());
             }
@@ -1772,7 +1805,7 @@ async fn resume_mineru(
     state: &AppState,
     mineru: &MinerUClient,
     active: &SharedActivePaths,
-    semaphore: &Arc<Semaphore>,
+    _semaphore: &Arc<Semaphore>,
     task: TaskRecord,
     request: ScheduleRequest,
 ) {
@@ -1801,13 +1834,12 @@ async fn resume_mineru(
     let state = state.clone();
     let mineru = mineru.clone();
     let active = active.clone();
-    let semaphore = semaphore.clone();
     tauri::async_runtime::spawn(async move {
         let result = tokio::select! {
             _ = control.cancelled() => Err(ProfileCancelled.into()),
             result = async {
             let _operation_permit = control.write_permit().await?;
-            let _permit = semaphore.acquire_owned().await?;
+            let _permit = mineru.cloud_semaphore().acquire_owned().await?;
             if !state.conversion_priority.allows(&task.id) { return Ok(()); }
             if state.storage.get_task(&task.id)?.is_none_or(|current| {
                 current.output_path != task.output_path || current.mineru_batch_id != task.mineru_batch_id
@@ -2202,14 +2234,22 @@ async fn reconcile_missing_sources(state: &AppState, active: &SharedActivePaths)
                     continue;
                 }
             }
-            if active.lock().await.running.contains(source) {
+            if active.lock().await.running.contains(source)
+                || state.storage.has_active_mineru_parts(&task.id)?
+            {
                 continue;
             }
             if let Some(output) = task.output_path.as_deref().map(Path::new) {
                 match profile.delete_policy {
                     DeletePolicy::Keep => {}
-                    DeletePolicy::Trash => remove_generated_output(&profile, output, true)?,
-                    DeletePolicy::Delete => remove_generated_output(&profile, output, false)?,
+                    DeletePolicy::Trash => {
+                        remove_generated_output(&profile, output, true)?;
+                        let _ = state.storage.delete_tag_job_by_path(output);
+                    }
+                    DeletePolicy::Delete => {
+                        remove_generated_output(&profile, output, false)?;
+                        let _ = state.storage.delete_tag_job_by_path(output);
+                    }
                 }
             }
             state.storage.delete_task(&task.id)?;
@@ -3229,7 +3269,7 @@ mod tests {
         std::fs::write(input.join("客户乙").join("忽略.tmp"), b"tmp").unwrap();
         let profile = temporary_profile(&input, &output);
 
-        let files = scan_profile_tree(
+        let (files, _) = scan_profile_tree(
             &profile,
             &input,
             &crate::models::default_enabled_extensions(),

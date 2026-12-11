@@ -5,6 +5,7 @@ mod decision_model;
 mod diagnostics;
 mod file_actions;
 mod file_browser;
+mod fs_guard;
 mod index_runtime;
 mod knowledge_index;
 mod local_conversion;
@@ -77,11 +78,16 @@ pub fn run() {
             app.manage(locale::TrayMenu { show, quit });
             let mut tray = TrayIconBuilder::new()
                 .menu(&menu)
-                .show_menu_on_left_click(false)
+                .show_menu_on_left_click(cfg!(target_os = "macos"))
                 .tooltip("CPAH Docs")
                 .on_menu_event(|app, event| match event.id().as_ref() {
                     "show" => show_main_window(app),
-                    "quit" => app.exit(0),
+                    "quit" => {
+                        if let Some(state) = app.try_state::<AppState>() {
+                            state.cancel_all_profiles();
+                        }
+                        app.exit(0);
+                    }
                     _ => {}
                 })
                 .on_tray_icon_event(|tray, event| {

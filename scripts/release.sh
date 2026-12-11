@@ -29,9 +29,7 @@ fi
 rustup target add aarch64-apple-darwin x86_64-apple-darwin
 cargo fmt --manifest-path src-tauri/Cargo.toml --all -- --check
 npm run build
-npm run test:files
-npm run test:tag-import
-npm run test:i18n
+npm test
 cargo test --manifest-path src-tauri/Cargo.toml --all-targets
 cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
 # The DMG builder otherwise asks Finder to arrange the bundle window. That
@@ -45,15 +43,24 @@ if command -v mapfile >/dev/null 2>&1; then
   mapfile_supported=true
 fi
 if [[ "$mapfile_supported" == true ]]; then
-  mapfile -t dmg_files < <(find "$dmg_directory" -maxdepth 1 -type f -name '*.dmg' -print)
+  mapfile -t dmg_files < <(find "$dmg_directory" -maxdepth 1 -type f -name "*_${package_version}_*.dmg" -print)
 else
   dmg_files=()
   while IFS= read -r dmg_file; do
     dmg_files+=("$dmg_file")
-  done < <(find "$dmg_directory" -maxdepth 1 -type f -name '*.dmg' -print)
+  done < <(find "$dmg_directory" -maxdepth 1 -type f -name "*_${package_version}_*.dmg" -print)
+fi
+if [[ "${#dmg_files[@]}" -eq 0 ]]; then
+  if [[ "$mapfile_supported" == true ]]; then
+    mapfile -t dmg_files < <(find "$dmg_directory" -maxdepth 1 -type f -name '*.dmg' -print)
+  else
+    while IFS= read -r dmg_file; do
+      dmg_files+=("$dmg_file")
+    done < <(find "$dmg_directory" -maxdepth 1 -type f -name '*.dmg' -print)
+  fi
 fi
 if [[ "${#dmg_files[@]}" -ne 1 ]]; then
-  echo "Expected exactly one release DMG in $dmg_directory, found ${#dmg_files[@]}" >&2
+  echo "Expected exactly one release DMG for v${package_version} in $dmg_directory, found ${#dmg_files[@]}" >&2
   exit 1
 fi
 

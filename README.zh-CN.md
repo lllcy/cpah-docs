@@ -147,7 +147,7 @@ npm run tauri dev
 ```shell
 npm run build
 npm test
-npm run test:files
+npm run prepare:qpdf
 cargo fmt --manifest-path src-tauri/Cargo.toml --all -- --check
 cargo test --manifest-path src-tauri/Cargo.toml --all-targets
 cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
@@ -175,6 +175,6 @@ Windows 生成 `release/CPAH-Docs-v<版本>-windows-x64.exe`；macOS 生成 `rel
 - 项目原创代码采用 [MIT License](LICENSE)，第三方组件许可与声明见 [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md)。
 - 参与开发请阅读 [贡献指南](CONTRIBUTING.zh-CN.md)、[社区行为准则](CODE_OF_CONDUCT.zh-CN.md) 和 [翻译维护说明](docs/internationalization.md)，欢迎中文或英文贡献。
 - 安全漏洞请按照 [安全策略](SECURITY.zh-CN.md) 私下报告，不要发布包含凭据或真实文档的公开 Issue。
-- CI 会在 Windows 和 macOS 上自动构建前端，并执行 Rust 格式、测试和 Clippy 检查；依赖安全检查每周运行。
+- CI 会在 Windows 和 macOS 上自动构建前端，并执行 Rust 格式、测试和 Clippy 检查；依赖安全检查可通过 GitHub Actions（`security.yml`）手动触发。
 
 CPAH Docs 与 MinerU、OpenAI 及其他模型服务提供方不存在隶属或官方合作关系。使用云端解析或模型分类前，请自行确认对应服务条款、数据处理规则与费用。

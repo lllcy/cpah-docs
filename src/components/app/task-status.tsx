@@ -53,12 +53,12 @@ export function TaskProgress({ task }: { task: TaskRecord }) {
   return (
     <div>
       <div className="mb-1.5 flex items-center justify-between gap-3 text-[11px] text-muted-foreground">
-        <span className="truncate">{translate(label)}</span>
+        <span className="truncate">{label}</span>
         {hasParts ? (
           <span className="shrink-0 tabular-nums">{t("{p0}/{p1} 片", { p0: task.partCompletedCount ?? 0, p1: task.partCount ?? 0 })}</span>
         ) : hasPages && <span className="shrink-0 tabular-nums">{t("{p0}/{p1} 页 · {p2}%", { p0: extracted ?? 0, p1: total ?? 0, p2: percentage ?? 0 })}</span>}
       </div>
-      <div className="h-1 overflow-hidden rounded-full bg-muted" role="progressbar" aria-label={translate(label)} aria-valuemin={0} aria-valuemax={hasParts ? task.partCount : hasPages ? total : undefined} aria-valuenow={hasParts ? task.partCompletedCount : hasPages ? extracted : undefined}>
+      <div className="h-1 overflow-hidden rounded-full bg-muted" role="progressbar" aria-label={label} aria-valuemin={0} aria-valuemax={hasParts ? (task.partCount ?? undefined) : hasPages ? (total ?? undefined) : undefined} aria-valuenow={hasParts ? (task.partCompletedCount ?? undefined) : hasPages ? (extracted ?? undefined) : undefined}>
         {hasParts || hasPages ? (
           <div className="h-full rounded-full bg-primary transition-[width] duration-300" style={{ width: `${hasParts ? Math.round(((task.partCompletedCount ?? 0) / (task.partCount ?? 1)) * 100) : percentage}%` }} />
         ) : (

@@ -59,20 +59,34 @@ impl Storage {
         let mut connection = self.open()?;
         let transaction =
             connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        for task in tasks {
-            let old_source = Path::new(&task.source_path);
-            let source = renamed_directory_path(old_source, renames);
-            if source == old_source {
-                continue;
-            }
-            let output = task
-                .output_path
-                .as_deref()
-                .map(|path| renamed_directory_path(Path::new(path), &outputs));
+        let task_updates = tasks
+            .into_iter()
+            .filter_map(|task| {
+                let old_source = Path::new(&task.source_path);
+                let source = renamed_directory_path(old_source, renames);
+                if source == old_source {
+                    return None;
+                }
+                let output = task
+                    .output_path
+                    .as_deref()
+                    .map(|path| renamed_directory_path(Path::new(path), &outputs));
+                Some((task.id, source, output))
+            })
+            .collect::<Vec<_>>();
+        // Two-phase placeholder update avoids UNIQUE collisions during swapped
+        // or case-only renames.
+        for (task_id, _, _) in &task_updates {
+            transaction.execute(
+                "UPDATE tasks SET source_path=?2 WHERE id=?1",
+                params![task_id, format!("__cpah_rename__:{task_id}")],
+            )?;
+        }
+        for (task_id, source, output) in &task_updates {
             transaction.execute(
                 "UPDATE tasks SET source_path=?2, relative_path=?3, output_path=?4 WHERE id=?1",
                 params![
-                    task.id,
+                    task_id,
                     source.to_string_lossy(),
                     source.strip_prefix(input)?.to_string_lossy(),
                     output
@@ -81,16 +95,28 @@ impl Storage {
                 ],
             )?;
         }
-        for job in tags {
-            let old_markdown = Path::new(&job.markdown_path);
-            let markdown = renamed_directory_path(old_markdown, &outputs);
-            if markdown == old_markdown {
-                continue;
-            }
+        let tag_updates = tags
+            .into_iter()
+            .filter_map(|job| {
+                let old_markdown = Path::new(&job.markdown_path);
+                let markdown = renamed_directory_path(old_markdown, &outputs);
+                if markdown == old_markdown {
+                    return None;
+                }
+                Some((job.id, markdown))
+            })
+            .collect::<Vec<_>>();
+        for (job_id, _) in &tag_updates {
+            transaction.execute(
+                "UPDATE tag_jobs SET markdown_path=?2 WHERE id=?1",
+                params![job_id, format!("__cpah_rename__:{job_id}")],
+            )?;
+        }
+        for (job_id, markdown) in &tag_updates {
             transaction.execute(
                 "UPDATE tag_jobs SET markdown_path=?2, relative_path=?3 WHERE id=?1",
                 params![
-                    job.id,
+                    job_id,
                     markdown.to_string_lossy(),
                     markdown.strip_prefix(output_root)?.to_string_lossy(),
                 ],

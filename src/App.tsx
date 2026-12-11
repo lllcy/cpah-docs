@@ -1,4 +1,4 @@
-import { t } from "./i18n.ts";
+import { t, translate } from "./i18n.ts";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { getVersion } from "@tauri-apps/api/app";
@@ -10,6 +10,8 @@ import {
   emptySettings,
   errorMessage,
   makeProfile,
+  mergeAppliedTagging,
+  mergeSavedSettings,
   pendingStatuses,
   profileSignature,
   profilesReadyToSave,
@@ -64,7 +66,7 @@ export default function App() {
   const [rescanning, setRescanning] = useState(false);
   const [retryingFailed, setRetryingFailed] = useState(false);
   const [healthReport, setHealthReport] = useState<HealthReport | null>(null);
-  const [appVersion, setAppVersion] = useState("1.3.0");
+  const [appVersion, setAppVersion] = useState("1.5.4");
   const [checkingHealth, setCheckingHealth] = useState(false);
   const [copyingDiagnostics, setCopyingDiagnostics] = useState(false);
   const [pausing, setPausing] = useState(false);
@@ -80,6 +82,7 @@ export default function App() {
   const savingSettingsRef = useRef(false);
   const removingProfileIdRef = useRef<string | null>(null);
   const initialViewResolvedRef = useRef(false);
+  const refreshSeqRef = useRef(0);
   const { theme, setTheme } = useThemeMode();
 
   useEffect(() => {
@@ -91,12 +94,31 @@ export default function App() {
     return () => { current = false; };
   }, [locale]);
 
-  const refresh = useCallback(async (includeSettings = false) => {
+  const refresh = useCallback(async (includeSettings = false, forceReloadSettings = false) => {
+    const seq = ++refreshSeqRef.current;
     try {
       const dashboard = previewMode ? previewDashboard : await invoke<Dashboard>("get_dashboard");
+      if (seq !== refreshSeqRef.current) return;
       if (includeSettings) {
-        setSettings(dashboard.settings);
         setPersistedSettings(dashboard.settings);
+        if (forceReloadSettings || (!savingSettingsRef.current && !removingProfileIdRef.current)) {
+          setSettings((current) => {
+            if (forceReloadSettings || !initialViewResolvedRef.current) {
+              return dashboard.settings;
+            }
+            // Only replace local settings if no unsaved profile/extension edits are pending.
+            return settingsSaveSignature(current) === settingsSaveSignature(dashboard.settings)
+              ? dashboard.settings
+              : {
+                  ...current,
+                  monitoringPaused: dashboard.settings.monitoringPaused,
+                  paused: dashboard.settings.paused,
+                  classificationPaused: dashboard.settings.classificationPaused,
+                  mineruConfigured: dashboard.settings.mineruConfigured,
+                  agent: dashboard.settings.agent,
+                };
+          });
+        }
         setAutoSaveError("");
         failedAutoSaveSignatureRef.current = null;
         if (!initialViewResolvedRef.current) {
@@ -108,15 +130,17 @@ export default function App() {
       setTagJobs(dashboard.tagJobs);
       setTaskTotal(dashboard.taskTotal);
       setTagJobTotal(dashboard.tagJobTotal);
-      setLoadError([dashboard.runtimeError, dashboard.tagRuntimeError, dashboard.indexRuntimeError].filter(Boolean).join("；"));
+      const separator = locale === "zh-CN" ? "；" : "; ";
+      setLoadError([dashboard.runtimeError, dashboard.tagRuntimeError, dashboard.indexRuntimeError].filter(Boolean).map((item) => translate(item!)).join(separator));
       setConnectionFailed(false);
     } catch (error) {
+      if (seq !== refreshSeqRef.current) return;
       setLoadError(errorMessage(error));
       setConnectionFailed(true);
     } finally {
-      setLoading(false);
+      if (seq === refreshSeqRef.current) setLoading(false);
     }
-  }, []);
+  }, [locale]);
 
   useEffect(() => {
     void refresh(true);
@@ -191,7 +215,7 @@ export default function App() {
 
   useEffect(() => {
     if (!notice) return;
-    const timer = window.setTimeout(() => setNotice(null), 3200);
+    const timer = window.setTimeout(() => setNotice(null), notice.kind === "error" ? 6000 : 3200);
     return () => window.clearTimeout(timer);
   }, [notice]);
 
@@ -240,7 +264,7 @@ export default function App() {
 
   async function manualRefresh() {
     setRefreshing(true);
-    await refresh();
+    await refresh(true, false);
     setRefreshing(false);
   }
 
@@ -342,8 +366,12 @@ export default function App() {
       patchProfile(profileId, { [field]: selected });
       return;
     }
-    const selected = await open({ directory: true, multiple: false });
-    if (typeof selected === "string") patchProfile(profileId, { [field]: selected });
+    try {
+      const selected = await open({ directory: true, multiple: false });
+      if (typeof selected === "string") patchProfile(profileId, { [field]: selected });
+    } catch (error) {
+      setNotice({ kind: "error", message: errorMessage(error) });
+    }
   }
 
   async function saveSettings(automatic = false, snapshot = settings) {
@@ -365,10 +393,13 @@ export default function App() {
           expectedProfileIds: persistedSettings.profiles.map((profile) => profile.id),
         });
       }
-      setPersistedSettings(saved);
-      setSettings((current) => (
-        settingsSaveSignature(current) === submittedSignature ? saved : current
-      ));
+      setPersistedSettings((current) => ({
+        ...current,
+        profiles: saved.profiles,
+        enabledExtensions: saved.enabledExtensions,
+        mineruBaseUrl: saved.mineruBaseUrl,
+      }));
+      setSettings((current) => mergeSavedSettings(current, saved, submittedSignature));
       failedAutoSaveSignatureRef.current = null;
       if (!automatic) {
         setNotice({ kind: "success", message: t("设置已保存，监控任务已重新加载。") });
@@ -453,12 +484,13 @@ export default function App() {
   }
 
   async function applyTagging(profileId: string, tagging: TaggingConfig, processExisting: boolean) {
+    if (savingSettingsRef.current || removingProfileIdRef.current) return;
     try {
       const saved = previewMode
         ? { ...settings, profiles: settings.profiles.map((profile) => profile.id === profileId ? { ...profile, tagging } : profile) }
         : await invoke<AppSettings>("apply_tagging_config", { profileId, tagging, processExisting });
-      setSettings(saved);
-      setPersistedSettings(saved);
+      setPersistedSettings((current) => mergeAppliedTagging(current, saved, profileId));
+      setSettings((current) => mergeAppliedTagging(current, saved, profileId));
       setNotice({ kind: "success", message: tagging.enabled ? (processExisting ? t("分类规则已应用，现有 Markdown 正在排队。") : t("分类规则已应用，仅自动分类新文件。")) : t("该目录的 Agent 文档分类已关闭，待执行任务已取消。") });
       await refresh();
     } catch (error) {
@@ -599,19 +631,18 @@ export default function App() {
   }
 
   async function togglePaused() {
+    const requestedPaused = !settings.paused;
     setPausing(true);
     try {
-      if (previewMode) {
-        setSettings((current) => ({ ...current, paused: !current.paused }));
-      } else {
-        const saved = await invoke<AppSettings>("set_paused", { paused: !settings.paused });
-        setSettings((current) => ({ ...current, paused: saved.paused }));
-        setPersistedSettings((current) => ({ ...current, paused: saved.paused }));
-      }
-      const nextPaused = !settings.paused;
+      const saved = previewMode
+        ? { ...settings, paused: requestedPaused }
+        : await invoke<AppSettings>("set_paused", { paused: requestedPaused });
+      setSettings((current) => ({ ...current, paused: saved.paused }));
+      setPersistedSettings((current) => ({ ...current, paused: saved.paused }));
+      if (!saved.paused) await refresh();
       setNotice({
         kind: "success",
-        message: nextPaused
+        message: saved.paused
           ? t("转换已停止；目录监听仍会把新文件加入待执行，已提交的 MinerU 任务会正常完成。")
           : t("转换已开始；正在处理待执行队列。"),
       });
@@ -683,12 +714,12 @@ export default function App() {
 
   function selectTask(taskId: string) {
     setSelectedTaskId(taskId);
-    setInspectorOpen(true);
+    if (window.innerWidth <= 1180) setInspectorOpen(true);
   }
 
   function selectTag(tagId: string) {
     setSelectedTagId(tagId);
-    setInspectorOpen(true);
+    if (window.innerWidth <= 1180) setInspectorOpen(true);
   }
 
   function showTasks(taskId?: string) {
@@ -877,7 +908,11 @@ export default function App() {
       )}
 
       {notice && (
-        <div className={cn("fixed right-4 top-16 z-50 flex max-w-sm items-center gap-2 rounded-md border bg-card px-3 py-2 text-[11px] shadow-lg", notice.kind === "error" ? "border-destructive/30 text-destructive" : "border-success/30 text-foreground")}>
+        <div
+          role={notice.kind === "error" ? "alert" : "status"}
+          aria-live={notice.kind === "error" ? "assertive" : "polite"}
+          className={cn("fixed right-4 top-16 z-50 flex max-w-sm items-center gap-2 rounded-md border bg-card px-3 py-2 text-[11px] shadow-lg", notice.kind === "error" ? "border-destructive/30 text-destructive" : "border-success/30 text-foreground")}
+        >
           {notice.kind === "error" ? <AlertCircle className="size-3.5 shrink-0" /> : <Check className="size-3.5 shrink-0 text-success" />}
           <span className="leading-5">{notice.message}</span>
           <IconAction label={t("关闭通知")} size="icon-sm" onClick={() => setNotice(null)}><X /></IconAction>

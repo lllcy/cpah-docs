@@ -61,14 +61,8 @@ try {
     npm.cmd run build
     if ($LASTEXITCODE -ne 0) { throw "Frontend production build failed" }
 
-    npm.cmd run test:files
-    if ($LASTEXITCODE -ne 0) { throw "File browser tests failed" }
-
-    npm.cmd run test:tag-import
-    if ($LASTEXITCODE -ne 0) { throw "Category import tests failed" }
-
-    npm.cmd run test:i18n
-    if ($LASTEXITCODE -ne 0) { throw "Internationalization tests failed" }
+    npm.cmd test
+    if ($LASTEXITCODE -ne 0) { throw "Frontend tests failed" }
 
     cargo test --manifest-path src-tauri/Cargo.toml --all-targets
     if ($LASTEXITCODE -ne 0) { throw "Rust tests failed" }
@@ -89,14 +83,15 @@ try {
 
     $artifactDirectory = Join-Path $projectRoot "release"
     New-Item -ItemType Directory -Path $artifactDirectory -Force | Out-Null
-    $artifactName = "CPAH-Docs-v$packageVersion-windows-x64.exe"
+    $arch = if ($env:PROCESSOR_ARCHITECTURE -eq "ARM64") { "arm64" } else { "x64" }
+    $artifactName = "CPAH-Docs-v$packageVersion-windows-$arch.exe"
     $artifactPath = Join-Path $artifactDirectory $artifactName
     Copy-Item -LiteralPath $sourceExe -Destination $artifactPath -Force
     Copy-Item -LiteralPath (Join-Path $projectRoot "LICENSE") -Destination (Join-Path $artifactDirectory "LICENSE.txt") -Force
     Copy-Item -LiteralPath $thirdPartyLicensesPath -Destination (Join-Path $artifactDirectory "THIRD_PARTY_LICENSES.md") -Force
 
     $hash = Get-Sha256Hex $artifactPath
-    Set-Content -LiteralPath (Join-Path $artifactDirectory "SHA256SUMS.txt") -Value "$hash  $artifactName" -Encoding ascii
+    [System.IO.File]::WriteAllText((Join-Path $artifactDirectory "SHA256SUMS.txt"), "$hash  $artifactName`n", [System.Text.ASCIIEncoding]::new())
     Write-Host "Release artifact: $artifactPath"
     Write-Host "SHA-256: $hash"
 }

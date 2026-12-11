@@ -18,8 +18,8 @@ pub(super) fn convert(bytes: &[u8]) -> Result<ConversionArtifact> {
 fn convert_with_asset_limit(bytes: &[u8], asset_limit: usize) -> Result<ConversionArtifact> {
     let archive = mailparse::parse_mail(bytes).context("MHTML 存档解析失败")?;
     let mut parts = Vec::new();
-    collect_parts(&archive, None, &mut parts)?;
-    let root = html_part(&archive)?.context("MHTML 存档中没有 HTML 正文")?;
+    collect_parts(&archive, None, &mut parts, 0)?;
+    let root = html_part(&archive, 0)?.context("MHTML 存档中没有 HTML 正文")?;
     let root_location = parts
         .iter()
         .find(|(part, _)| std::ptr::eq(*part, root))
@@ -136,11 +136,17 @@ fn convert_with_asset_limit(bytes: &[u8], asset_limit: usize) -> Result<Conversi
     Ok(artifact)
 }
 
+const MAX_MIME_DEPTH: usize = 32;
+
 fn collect_parts<'a, 'b>(
     part: &'a ParsedMail<'b>,
     inherited_location: Option<&Url>,
     parts: &mut Vec<(&'a ParsedMail<'b>, Option<Url>)>,
+    depth: usize,
 ) -> Result<()> {
+    if depth > MAX_MIME_DEPTH {
+        bail!("MHTML 存档嵌套层级过深");
+    }
     if parts.len() >= MAX_PARTS {
         bail!("MHTML 存档包含过多资源");
     }
@@ -151,12 +157,15 @@ fn collect_parts<'a, 'b>(
         .or_else(|| inherited_location.cloned());
     parts.push((part, location.clone()));
     for child in &part.subparts {
-        collect_parts(child, location.as_ref(), parts)?;
+        collect_parts(child, location.as_ref(), parts, depth + 1)?;
     }
     Ok(())
 }
 
-fn html_part<'a, 'b>(part: &'a ParsedMail<'b>) -> Result<Option<&'a ParsedMail<'b>>> {
+fn html_part<'a, 'b>(part: &'a ParsedMail<'b>, depth: usize) -> Result<Option<&'a ParsedMail<'b>>> {
+    if depth > MAX_MIME_DEPTH {
+        bail!("MHTML 存档嵌套层级过深");
+    }
     if matches!(
         part.ctype.mimetype.as_str(),
         "text/html" | "application/xhtml+xml"
@@ -176,10 +185,10 @@ fn html_part<'a, 'b>(part: &'a ParsedMail<'b>) -> Result<Option<&'a ParsedMail<'
                     .is_some_and(|id| content_id(&id) == content_id(start))
             })
             .context("MHTML 存档指定的正文资源不存在")?;
-        return html_part(root);
+        return html_part(root, depth + 1);
     }
     for child in &part.subparts {
-        if let Some(root) = html_part(child)? {
+        if let Some(root) = html_part(child, depth + 1)? {
             return Ok(Some(root));
         }
     }

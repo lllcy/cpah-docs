@@ -173,6 +173,6 @@ To regenerate licenses, run `node scripts/generate-third-party-licenses.mjs` wit
 
 ## Contributing and licenses
 
-Contributions in English or Chinese are welcome. Read [CONTRIBUTING.md](CONTRIBUTING.md), the [Code of Conduct](CODE_OF_CONDUCT.md) and the [translation guide](docs/internationalization.md). Changes are checked on Windows and macOS in CI; dependency security checks run weekly.
+Contributions in English or Chinese are welcome. Read [CONTRIBUTING.md](CONTRIBUTING.md), the [Code of Conduct](CODE_OF_CONDUCT.md) and the [translation guide](docs/internationalization.md). Changes are checked on Windows and macOS in CI; dependency security checks can be run manually via GitHub Actions (`security.yml`).
 
 Original code is licensed under [MIT](LICENSE). See [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md) for third-party notices. Report vulnerabilities privately as described in [SECURITY.md](SECURITY.md).

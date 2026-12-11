@@ -49,10 +49,11 @@ fn hash_reader(mut reader: impl Read) -> Result<Vec<u8>> {
     Ok(hash.finalize().to_vec())
 }
 
-fn cache_matches(directory: &Path) -> bool {
+fn verify_cache(directory: &Path, verify_hashes: bool) -> bool {
     let Ok(mut archive) = zip::ZipArchive::new(Cursor::new(ARCHIVE)) else {
         return false;
     };
+    let mut expected_files = std::collections::HashSet::with_capacity(archive.len());
     for index in 0..archive.len() {
         let Ok(mut entry) = archive.by_index(index) else {
             return false;
@@ -60,25 +61,60 @@ fn cache_matches(directory: &Path) -> bool {
         let Some(relative) = entry.enclosed_name() else {
             return false;
         };
-        let Ok(file) = File::open(directory.join(relative)) else {
+        expected_files.insert(relative.clone());
+        let target = directory.join(&relative);
+        if crate::fs_guard::is_path_link_or_reparse(&target) {
+            return false;
+        }
+        let Ok(file) = File::open(&target) else {
             return false;
         };
         if !file
             .metadata()
-            .is_ok_and(|metadata| metadata.len() == entry.size())
+            .is_ok_and(|metadata| metadata.is_file() && metadata.len() == entry.size())
         {
             return false;
         }
-        if !matches!((hash_reader(&mut entry), hash_reader(file)), (Ok(expected), Ok(actual)) if expected == actual)
+        if verify_hashes
+            && !matches!((hash_reader(&mut entry), hash_reader(file)), (Ok(expected), Ok(actual)) if expected == actual)
         {
             return false;
+        }
+    }
+    // Reject unexpected extra files (e.g. planted DLLs in bin/) inside the extracted runtime.
+    for entry in walkdir::WalkDir::new(directory).follow_links(false) {
+        let Ok(entry) = entry else {
+            return false;
+        };
+        if entry.depth() == 0 {
+            continue;
+        }
+        if crate::fs_guard::is_walkdir_link_or_reparse(&entry) {
+            return false;
+        }
+        if entry.file_type().is_file() {
+            let Ok(relative) = entry.path().strip_prefix(directory) else {
+                return false;
+            };
+            if !expected_files.contains(relative) {
+                return false;
+            }
         }
     }
     true
 }
 
+fn cache_matches(directory: &Path) -> bool {
+    verify_cache(directory, true)
+}
+
 fn install_runtime(root: &Path) -> Result<PathBuf> {
     fs::create_dir_all(root).context("无法创建 QPDF 运行缓存目录")?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(root, fs::Permissions::from_mode(0o700));
+    }
     let root = dunce::canonicalize(root)?;
     let digest = Sha256::digest(ARCHIVE)
         .iter()
@@ -119,6 +155,7 @@ fn install_runtime(root: &Path) -> Result<PathBuf> {
             fs::remove_dir_all(&destination)?;
         }
         fs::rename(staging.path(), &destination).context("无法安装内置 QPDF 运行文件")?;
+        let _ = staging.keep();
     }
     let name = if cfg!(windows) { "qpdf.exe" } else { "qpdf" };
     Ok(destination.join("bin").join(name))
@@ -129,7 +166,10 @@ fn executable() -> Result<PathBuf> {
         .get_or_init(|| Mutex::new(None))
         .lock()
         .map_err(|_| anyhow::anyhow!("QPDF 运行缓存锁异常"))?;
-    if let Some(path) = cached.as_ref() {
+    if let Some(path) = cached.as_ref()
+        && let Some(destination) = path.parent().and_then(Path::parent)
+        && verify_cache(destination, false)
+    {
         return Ok(path.clone());
     }
     let path = install_runtime(&cache_root()).context("无法准备内置 QPDF；请重新安装最新版程序")?;
@@ -296,6 +336,25 @@ mod tests {
                 .unwrap()
                 .success()
         );
+    }
+
+    #[test]
+    fn planted_extra_file_invalidates_qpdf_cache_and_is_removed_on_repair() {
+        let temporary = tempfile::tempdir().unwrap();
+        let executable = install_runtime(temporary.path()).unwrap();
+        let bin_dir = executable.parent().unwrap();
+        let destination = bin_dir.parent().unwrap();
+        assert!(cache_matches(destination));
+
+        let planted = bin_dir.join("planted-helper.dll");
+        fs::write(&planted, b"unexpected").unwrap();
+        assert!(!cache_matches(destination));
+        assert!(!verify_cache(destination, false));
+
+        let repaired = install_runtime(temporary.path()).unwrap();
+        assert_eq!(repaired, executable);
+        assert!(!planted.exists());
+        assert!(cache_matches(destination));
     }
 
     #[test]

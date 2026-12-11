@@ -187,28 +187,14 @@ export function makeProfile(): WatchProfile {
   };
 }
 
-export function profileSignature(profile: WatchProfile) {
-  return JSON.stringify([
-    profile.id,
-    profile.name,
-    profile.inputDir,
-    profile.outputDir,
-    profile.enabled,
-    profile.deletePolicy,
-    profile.tagging,
-  ]);
-}
-
-export function profilesSignature(profiles: WatchProfile[]) {
-  return JSON.stringify(profiles.map(profileSignature));
-}
-
-export function settingsSaveSignature(settings: AppSettings) {
-  return JSON.stringify([
-    profilesSignature(settings.profiles),
-    settings.enabledExtensions,
-  ]);
-}
+import { profileSignature } from "./settings-sync";
+export {
+  mergeAppliedTagging,
+  mergeSavedSettings,
+  profileSignature,
+  profilesSignature,
+  settingsSaveSignature,
+} from "./settings-sync";
 
 export function profilesReadyToSave(profiles: WatchProfile[]) {
   return profiles.every((profile) => {
@@ -277,8 +263,12 @@ export function conversionEngineLabel(task: TaskRecord) {
 
 export function useThemeMode() {
   const [theme, setTheme] = useState<ThemeMode>(() => {
-    const saved = window.localStorage.getItem("cpahelper-theme");
-    return saved === "light" || saved === "dark" || saved === "system" ? saved : "system";
+    try {
+      const saved = window.localStorage.getItem("cpahelper-theme");
+      return saved === "light" || saved === "dark" || saved === "system" ? saved : "system";
+    } catch {
+      return "system";
+    }
   });
 
   useEffect(() => {
@@ -287,7 +277,11 @@ export function useThemeMode() {
       const dark = theme === "dark" || (theme === "system" && media.matches);
       document.documentElement.classList.toggle("dark", dark);
     };
-    window.localStorage.setItem("cpahelper-theme", theme);
+    try {
+      window.localStorage.setItem("cpahelper-theme", theme);
+    } catch {
+      // Ignore storage errors in restricted webview contexts.
+    }
     applyTheme();
     media.addEventListener("change", applyTheme);
     return () => media.removeEventListener("change", applyTheme);

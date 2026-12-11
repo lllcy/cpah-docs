@@ -8,7 +8,9 @@ use chrono::Utc;
 use rusqlite::{Connection, OptionalExtension, params, params_from_iter};
 use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::ops::{Deref, DerefMut};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use uuid::Uuid;
 
 mod output_migration;
@@ -16,11 +18,45 @@ mod source_rename;
 pub(crate) use output_migration::output_directory_changes;
 pub(crate) use source_rename::{OUTPUT_ALREADY_EXISTS, renamed_directory_path};
 
+const MAX_POOLED_CONNECTIONS: usize = 8;
+
+pub(crate) struct PooledConnection {
+    connection: Option<Connection>,
+    pool: Arc<Mutex<Vec<Connection>>>,
+}
+
+impl Deref for PooledConnection {
+    type Target = Connection;
+
+    fn deref(&self) -> &Self::Target {
+        self.connection.as_ref().expect("pooled connection active")
+    }
+}
+
+impl DerefMut for PooledConnection {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.connection.as_mut().expect("pooled connection active")
+    }
+}
+
+impl Drop for PooledConnection {
+    fn drop(&mut self) {
+        if let Some(connection) = self.connection.take()
+            && connection.is_autocommit()
+            && let Ok(mut pool) = self.pool.lock()
+            && pool.len() < MAX_POOLED_CONNECTIONS
+        {
+            pool.push(connection);
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct Storage {
     db_path: PathBuf,
     settings_path: PathBuf,
     settings_backup_path: PathBuf,
+    pool: Arc<Mutex<Vec<Connection>>>,
 }
 
 impl Storage {
@@ -31,17 +67,29 @@ impl Storage {
             db_path: data_dir.join("converter.db"),
             settings_path: data_dir.join("settings.json"),
             settings_backup_path: data_dir.join("settings.backup.json"),
+            pool: Arc::new(Mutex::new(Vec::new())),
         };
         storage.initialize_database()?;
         Ok(storage)
     }
 
-    fn open(&self) -> Result<Connection> {
+    fn open(&self) -> Result<PooledConnection> {
+        if let Ok(mut pool) = self.pool.lock()
+            && let Some(connection) = pool.pop()
+        {
+            return Ok(PooledConnection {
+                connection: Some(connection),
+                pool: self.pool.clone(),
+            });
+        }
         let connection = Connection::open(&self.db_path)
             .with_context(|| format!("无法打开任务数据库：{}", self.db_path.display()))?;
         connection.busy_timeout(std::time::Duration::from_secs(5))?;
-        connection.execute_batch("PRAGMA foreign_keys=ON;")?;
-        Ok(connection)
+        connection.execute_batch("PRAGMA foreign_keys=ON; PRAGMA synchronous=NORMAL;")?;
+        Ok(PooledConnection {
+            connection: Some(connection),
+            pool: self.pool.clone(),
+        })
     }
 
     pub fn check_database(&self) -> Result<()> {
@@ -107,6 +155,8 @@ impl Storage {
              );
              CREATE INDEX IF NOT EXISTS idx_tasks_profile ON tasks(profile_id);
              CREATE INDEX IF NOT EXISTS idx_tasks_status ON tasks(status);
+             CREATE INDEX IF NOT EXISTS idx_tasks_updated_at ON tasks(updated_at);
+             CREATE INDEX IF NOT EXISTS idx_tasks_status_updated ON tasks(status, updated_at);
              CREATE TABLE IF NOT EXISTS mineru_parts (
                id TEXT PRIMARY KEY,
                parent_task_id TEXT NOT NULL,
@@ -132,6 +182,7 @@ impl Storage {
              );
              CREATE INDEX IF NOT EXISTS idx_mineru_parts_parent ON mineru_parts(parent_task_id);
              CREATE INDEX IF NOT EXISTS idx_mineru_parts_status ON mineru_parts(status);
+             CREATE INDEX IF NOT EXISTS idx_mineru_parts_status_updated ON mineru_parts(status, updated_at);
              CREATE TABLE IF NOT EXISTS tag_jobs (
                id TEXT PRIMARY KEY,
                profile_id TEXT NOT NULL,
@@ -151,7 +202,9 @@ impl Storage {
                updated_at TEXT NOT NULL
              );
              CREATE INDEX IF NOT EXISTS idx_tag_jobs_profile ON tag_jobs(profile_id);
-             CREATE INDEX IF NOT EXISTS idx_tag_jobs_status ON tag_jobs(status);",
+             CREATE INDEX IF NOT EXISTS idx_tag_jobs_status ON tag_jobs(status);
+             CREATE INDEX IF NOT EXISTS idx_tag_jobs_updated_at ON tag_jobs(updated_at);
+             CREATE INDEX IF NOT EXISTS idx_tag_jobs_status_updated ON tag_jobs(status, updated_at);",
         )?;
         for (name, declaration) in [
             ("source_size", "INTEGER"),
@@ -768,9 +821,38 @@ impl Storage {
         Ok(())
     }
 
+    pub fn claim_resumed_mineru_part(&self, id: &str) -> Result<bool> {
+        let updated = self.open()?.execute(
+            "UPDATE mineru_parts SET status=?2, error=NULL, updated_at=?3
+             WHERE id=?1 AND status=?4",
+            params![
+                id,
+                JobStatus::Processing.as_str(),
+                Utc::now().to_rfc3339(),
+                JobStatus::WaitingMineru.as_str()
+            ],
+        )? == 1;
+        if updated && let Some(part) = self.get_mineru_part(id)? {
+            self.refresh_parent_part_summary(&part.parent_task_id)?;
+        }
+        Ok(updated)
+    }
+
+    pub fn has_active_mineru_parts(&self, parent_task_id: &str) -> Result<bool> {
+        let count: i64 = self.open()?.query_row(
+            "SELECT COUNT(*) FROM mineru_parts
+             WHERE parent_task_id=?1 AND status IN ('uploading', 'processing', 'converting')",
+            [parent_task_id],
+            |row| row.get(0),
+        )?;
+        Ok(count > 0)
+    }
+
     pub fn claim_parent_for_merge(&self, parent_task_id: &str) -> Result<bool> {
-        let connection = self.open()?;
-        let ready: i64 = connection.query_row(
+        let mut connection = self.open()?;
+        let transaction =
+            connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let ready: i64 = transaction.query_row(
             "SELECT CASE WHEN COUNT(*) > 0
                          AND SUM(CASE WHEN status='completed' AND artifact_ready=1 THEN 1 ELSE 0 END)=COUNT(*)
                          THEN 1 ELSE 0 END
@@ -781,7 +863,7 @@ impl Storage {
         if ready == 0 {
             return Ok(false);
         }
-        Ok(connection.execute(
+        let claimed = transaction.execute(
             "UPDATE tasks SET status=?2, error=NULL, updated_at=?3
              WHERE id=?1 AND status=?4",
             params![
@@ -790,7 +872,9 @@ impl Storage {
                 Utc::now().to_rfc3339(),
                 JobStatus::WaitingParts.as_str()
             ],
-        )? == 1)
+        )? == 1;
+        transaction.commit()?;
+        Ok(claimed)
     }
 
     pub fn reset_interrupted_parent_merges(&self, profile_id: Option<&str>) -> Result<usize> {
@@ -1041,6 +1125,15 @@ impl Storage {
         Ok(())
     }
 
+    pub fn delete_tag_job_by_path(&self, markdown_path: &Path) -> Result<()> {
+        let path_str = markdown_path.to_string_lossy();
+        self.open()?.execute(
+            "DELETE FROM tag_jobs WHERE markdown_path=?1",
+            [path_str.as_ref()],
+        )?;
+        Ok(())
+    }
+
     pub fn delete_disabled_waiting_tasks(&self, enabled_extensions: &[String]) -> Result<()> {
         let enabled = enabled_extensions
             .iter()
@@ -1077,8 +1170,9 @@ impl Storage {
     }
 
     pub fn count_tag_jobs_with_statuses(&self, statuses: &[TagJobStatus]) -> Result<usize> {
+        let connection = self.open()?;
         count_statuses(
-            &self.open()?,
+            &connection,
             "tag_jobs",
             statuses.iter().map(TagJobStatus::as_str),
         )

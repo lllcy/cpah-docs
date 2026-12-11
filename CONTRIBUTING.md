@@ -20,6 +20,7 @@ Before submitting a pull request:
 ```shell
 npm run build
 npm test
+npm run prepare:qpdf
 cargo fmt --manifest-path src-tauri/Cargo.toml --all -- --check
 cargo test --manifest-path src-tauri/Cargo.toml --all-targets
 cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings

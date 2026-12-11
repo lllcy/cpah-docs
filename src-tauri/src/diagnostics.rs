@@ -546,9 +546,7 @@ fn check_profile_overlaps(profiles: &[WatchProfile]) -> Vec<HealthCheck> {
     checks
 }
 
-fn paths_overlap(left: &Path, right: &Path) -> bool {
-    left == right || left.starts_with(right) || right.starts_with(left)
-}
+use crate::fs_guard::paths_overlap;
 
 fn runtime_check(id: &str, title: &str, error: Option<String>) -> HealthCheck {
     match error {

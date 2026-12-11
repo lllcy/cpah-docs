@@ -109,24 +109,44 @@ impl Write for RotatingWriter {
 
 impl RotatingFile {
     fn rotate(&mut self) -> io::Result<()> {
+        let log_path = self.directory.join("cpah-docs.log");
         self.file.take();
-        for number in (1..=LOG_BACKUPS).rev() {
-            let source = if number == 1 {
-                self.directory.join("cpah-docs.log")
-            } else {
-                self.directory.join(format!("cpah-docs.log.{}", number - 1))
-            };
-            let target = self.directory.join(format!("cpah-docs.log.{number}"));
-            if number == LOG_BACKUPS && target.exists() {
-                fs::remove_file(&target)?;
+        let rotate_result = (|| -> io::Result<()> {
+            for number in (1..=LOG_BACKUPS).rev() {
+                let source = if number == 1 {
+                    log_path.clone()
+                } else {
+                    self.directory.join(format!("cpah-docs.log.{}", number - 1))
+                };
+                let target = self.directory.join(format!("cpah-docs.log.{number}"));
+                if number == LOG_BACKUPS && target.exists() {
+                    fs::remove_file(&target)?;
+                }
+                if source.exists() {
+                    fs::rename(source, target)?;
+                }
             }
-            if source.exists() {
-                fs::rename(source, target)?;
+            Ok(())
+        })();
+        match rotate_result {
+            Ok(()) => {
+                self.file = Some(open_log(&log_path)?);
+                self.bytes = 0;
+                Ok(())
+            }
+            Err(error) => {
+                // Re-open the existing log file so transient Windows AV/indexer locks
+                // never permanently silence logging for the rest of the process lifetime.
+                if let Ok(reopened) = open_log(&log_path) {
+                    self.bytes = reopened
+                        .metadata()
+                        .map(|metadata| metadata.len())
+                        .unwrap_or(self.bytes);
+                    self.file = Some(reopened);
+                }
+                Err(error)
             }
         }
-        self.file = Some(open_log(&self.directory.join("cpah-docs.log"))?);
-        self.bytes = 0;
-        Ok(())
     }
 }
 

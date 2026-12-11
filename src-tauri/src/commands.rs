@@ -1,6 +1,7 @@
 use crate::converter::is_supported;
 use crate::diagnostics;
 use crate::file_browser::{self, FileBrowserResult, FileFilter};
+use crate::fs_guard::{is_executable_or_script, paths_overlap, validate_service_base_url};
 use crate::index_runtime::IndexRuntimeMessage;
 use crate::models::{
     AgentSettings, AppSettings, ClassificationModelType, Dashboard, HealthReport, JobStatus,
@@ -127,30 +128,31 @@ pub async fn search_profile_files(
 #[tauri::command]
 pub async fn get_dashboard(state: State<'_, AppState>) -> CommandResult<Dashboard> {
     const DASHBOARD_RECORD_LIMIT: usize = 5_000;
-    let mut tasks = state
-        .storage
-        .list_visible_tasks(DASHBOARD_RECORD_LIMIT)
-        .map_err(display_error)?;
-    let tag_jobs = state
-        .storage
-        .list_tag_jobs(DASHBOARD_RECORD_LIMIT)
-        .map_err(display_error)?;
-    let task_total = state.storage.visible_task_count().map_err(display_error)?;
-    let tag_job_total = state.storage.tag_job_count().map_err(display_error)?;
-    let by_output = tag_jobs
-        .iter()
-        .map(|job| (normalized_path_key(&job.markdown_path), job))
-        .collect::<HashMap<_, _>>();
-    for task in &mut tasks {
-        if let Some(job) = task
-            .output_path
-            .as_deref()
-            .and_then(|path| by_output.get(&normalized_path_key(path)))
-        {
-            task.tag_job_id = Some(job.id.clone());
-            task.tag_status = Some(job.status.clone());
+    let storage = state.storage.clone();
+    let (tasks, tag_jobs, task_total, tag_job_total) = tokio::task::spawn_blocking(move || {
+        let mut tasks = storage.list_visible_tasks(DASHBOARD_RECORD_LIMIT)?;
+        let tag_jobs = storage.list_tag_jobs(DASHBOARD_RECORD_LIMIT)?;
+        let task_total = storage.visible_task_count()?;
+        let tag_job_total = storage.tag_job_count()?;
+        let by_output = tag_jobs
+            .iter()
+            .map(|job| (normalized_path_key(&job.markdown_path), job))
+            .collect::<HashMap<_, _>>();
+        for task in &mut tasks {
+            if let Some(job) = task
+                .output_path
+                .as_deref()
+                .and_then(|path| by_output.get(&normalized_path_key(path)))
+            {
+                task.tag_job_id = Some(job.id.clone());
+                task.tag_status = Some(job.status.clone());
+            }
         }
-    }
+        anyhow::Ok((tasks, tag_jobs, task_total, tag_job_total))
+    })
+    .await
+    .map_err(display_error)?
+    .map_err(display_error)?;
     Ok(Dashboard {
         settings: state.settings.read().await.clone(),
         tasks,
@@ -240,8 +242,6 @@ pub async fn save_settings(
 ) -> CommandResult<AppSettings> {
     let (settings, removed_profile_ids, controls, tag_baselines) =
         save_settings_core(&state, settings, &expected_profile_ids).await?;
-    state.set_monitoring_paused_flag(settings.monitoring_paused);
-    state.set_paused_flag(settings.paused);
     cleanup_removed_profiles(&state, &removed_profile_ids, controls).await?;
     state
         .storage
@@ -401,6 +401,9 @@ async fn save_settings_serialized(
             .map_err(display_error)?;
     }
     *live = settings.clone();
+    state.set_monitoring_paused_flag(settings.monitoring_paused);
+    state.set_paused_flag(settings.paused);
+    state.set_classification_paused_flag(settings.classification_paused);
     state.ensure_profile_controls(settings.profiles.iter().map(|profile| profile.id.as_str()));
     let controls = removed_profile_ids
         .iter()
@@ -510,17 +513,45 @@ pub async fn open_managed_path(
     state: State<'_, AppState>,
     path: String,
 ) -> CommandResult<()> {
-    let target = dunce::canonicalize(Path::new(&path)).map_err(display_error)?;
-    let settings = state.settings.read().await;
-    let allowed = settings.profiles.iter().any(|profile| {
-        [&profile.input_dir, &profile.output_dir]
-            .into_iter()
+    let roots = {
+        let settings = state.settings.read().await;
+        settings
+            .profiles
+            .iter()
+            .flat_map(|profile| [profile.input_dir.clone(), profile.output_dir.clone()])
+            .collect::<Vec<_>>()
+    };
+    let target = tokio::task::spawn_blocking(move || -> anyhow::Result<PathBuf> {
+        let raw_path = Path::new(&path);
+        let target = dunce::canonicalize(raw_path)?;
+        let allowed = roots
+            .iter()
             .filter_map(|root| dunce::canonicalize(root).ok())
-            .any(|root| target.starts_with(root))
-    });
-    if !allowed {
-        return Err(format!("拒绝打开未配置目录中的路径：{}", target.display()));
-    }
+            .any(|root| target.starts_with(root));
+        if !allowed {
+            anyhow::bail!("拒绝打开未配置目录中的路径：{}", target.display());
+        }
+        if target.is_file()
+            && (is_executable_or_script(&target) || is_executable_or_script(raw_path))
+        {
+            anyhow::bail!(
+                "出于安全限制，不允许直接运行可执行文件或脚本：{}",
+                target.display()
+            );
+        }
+        if target.is_dir()
+            && (is_executable_or_script(&target) || is_executable_or_script(raw_path))
+        {
+            anyhow::bail!(
+                "出于安全限制，不允许直接启动应用程序包：{}",
+                target.display()
+            );
+        }
+        Ok(target)
+    })
+    .await
+    .map_err(display_error)?
+    .map_err(display_error)?;
     app.opener()
         .open_path(target.to_string_lossy().into_owned(), None::<String>)
         .map_err(display_error)
@@ -541,12 +572,14 @@ pub async fn set_mineru_token(state: State<'_, AppState>, token: String) -> Comm
     }
     AppState::write_mineru_token(token).map_err(display_error)?;
     {
-        let mut settings = state.settings.write().await;
-        settings.mineru_configured = true;
+        let mut live = state.settings.write().await;
+        let mut updated = live.clone();
+        updated.mineru_configured = true;
         state
             .storage
-            .save_settings(&settings)
+            .save_settings(&updated)
             .map_err(display_error)?;
+        *live = updated;
     }
     state
         .send_runtime(RuntimeMessage::RetryWaitingMineru)
@@ -656,12 +689,14 @@ pub async fn save_agent_settings(
         concurrency,
     };
     {
-        let mut settings = state.settings.write().await;
-        settings.agent = agent.clone();
+        let mut live = state.settings.write().await;
+        let mut updated = live.clone();
+        updated.agent = agent.clone();
         state
             .storage
-            .save_settings(&settings)
+            .save_settings(&updated)
             .map_err(display_error)?;
+        *live = updated;
     }
     state
         .send_tag_runtime(TagRuntimeMessage::Reload)
@@ -709,34 +744,33 @@ pub async fn preview_tagging_change(
         .into_iter()
         .find(|profile| profile.id == profile_id)
         .ok_or_else(|| "找不到监控目录".to_string())?;
-    let files = tokio::task::spawn_blocking(move || tag_runtime::discover_markdown_files(&profile))
-        .await
-        .map_err(display_error)?
-        .map_err(display_error)?;
     let hash = schema_hash(&tagging).map_err(display_error)?;
-    let mut new_files = 0;
-    let mut affected = 0;
-    for path in &files {
-        match state
-            .storage
-            .find_tag_job_by_path(path)
-            .map_err(display_error)?
-        {
-            None => {
-                new_files += 1;
-                affected += 1;
+    let storage = state.storage.clone();
+    tokio::task::spawn_blocking(move || -> anyhow::Result<TaggingImpact> {
+        let files = tag_runtime::discover_markdown_files(&profile)?;
+        let mut new_files = 0;
+        let mut affected = 0;
+        for path in &files {
+            match storage.find_tag_job_by_path(path)? {
+                None => {
+                    new_files += 1;
+                    affected += 1;
+                }
+                Some(job) if job.schema_hash != hash || job.status != TagJobStatus::Completed => {
+                    affected += 1;
+                }
+                Some(_) => {}
             }
-            Some(job) if job.schema_hash != hash || job.status != TagJobStatus::Completed => {
-                affected += 1;
-            }
-            Some(_) => {}
         }
-    }
-    Ok(TaggingImpact {
-        discovered: files.len(),
-        new_files,
-        affected,
+        Ok(TaggingImpact {
+            discovered: files.len(),
+            new_files,
+            affected,
+        })
     })
+    .await
+    .map_err(display_error)?
+    .map_err(display_error)
 }
 
 #[tauri::command]
@@ -747,9 +781,11 @@ pub async fn apply_tagging_config(
     process_existing: bool,
 ) -> CommandResult<AppSettings> {
     validate_tagging_config(&mut tagging).map_err(display_error)?;
+    let _profile_changes = state.profile_changes.lock().await;
     let settings = {
-        let mut settings = state.settings.write().await;
-        let profile = settings
+        let mut live = state.settings.write().await;
+        let mut updated = live.clone();
+        let profile = updated
             .profiles
             .iter_mut()
             .find(|profile| profile.id == profile_id)
@@ -757,9 +793,10 @@ pub async fn apply_tagging_config(
         profile.tagging = tagging;
         state
             .storage
-            .save_settings(&settings)
+            .save_settings(&updated)
             .map_err(display_error)?;
-        settings.clone()
+        *live = updated.clone();
+        updated
     };
     if !settings
         .profiles
@@ -875,10 +912,8 @@ fn validate_settings(settings: &mut AppSettings) -> anyhow::Result<()> {
             }
         }
     }
-    if settings.mineru_base_url.trim().is_empty() {
-        anyhow::bail!("MinerU API 地址不能为空");
-    }
-    settings.mineru_base_url = settings.mineru_base_url.trim_end_matches('/').to_string();
+    settings.mineru_base_url =
+        validate_service_base_url(&settings.mineru_base_url, "MinerU API 地址")?;
     settings.agent.concurrency = settings.agent.concurrency.clamp(1, 4);
     Ok(())
 }
@@ -902,10 +937,6 @@ fn canonical_directory(path: &Path, create: bool) -> anyhow::Result<PathBuf> {
         anyhow::bail!("目录不存在：{}", path.display());
     }
     Ok(dunce::canonicalize(path)?)
-}
-
-fn paths_overlap(left: &Path, right: &Path) -> bool {
-    left == right || left.starts_with(right) || right.starts_with(left)
 }
 
 fn display_error(error: impl std::fmt::Display) -> String {
@@ -941,6 +972,25 @@ mod tests {
         assert!(validate_agent_base_url("https://user:secret@example.com/v1").is_err());
         assert!(validate_agent_base_url("https://example.com/v1?key=secret").is_err());
         assert!(validate_agent_base_url("not a url").is_err());
+    }
+
+    #[test]
+    fn validates_mineru_base_url_strictly() {
+        let mut settings = crate::models::AppSettings {
+            mineru_base_url: " https://mineru.net/api/v4/ ".to_string(),
+            ..Default::default()
+        };
+        super::validate_settings(&mut settings).unwrap();
+        assert_eq!(settings.mineru_base_url, "https://mineru.net/api/v4");
+
+        settings.mineru_base_url = "http://127.0.0.1:8080/api/v4/".to_string();
+        super::validate_settings(&mut settings).unwrap();
+
+        settings.mineru_base_url = "http://mineru.net/api/v4".to_string();
+        assert!(super::validate_settings(&mut settings).is_err());
+
+        settings.mineru_base_url = "https://user:pass@mineru.net/api/v4".to_string();
+        assert!(super::validate_settings(&mut settings).is_err());
     }
 
     #[tokio::test]

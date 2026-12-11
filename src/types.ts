@@ -59,34 +59,36 @@ export type JobStatus =
 export interface TaskRecord {
   id: string;
   kind: "document" | "mineru_part";
-  parentTaskId?: string;
-  partIndex?: number;
-  partCount?: number;
-  pageStart?: number;
-  pageEnd?: number;
-  partMode?: "page_ranges" | "split_pdf";
-  partCompletedCount?: number;
-  partFailedCount?: number;
+  parentTaskId?: string | null;
+  partIndex?: number | null;
+  partCount?: number | null;
+  pageStart?: number | null;
+  pageEnd?: number | null;
+  partMode?: "page_ranges" | "split_pdf" | null;
+  partCompletedCount?: number | null;
+  partFailedCount?: number | null;
   profileId: string;
   sourcePath: string;
   relativePath: string;
-  sourceHash?: string;
-  sourceSize?: number;
-  sourceModifiedMs?: number;
+  sourceHash?: string | null;
+  sourceSize?: number | null;
+  sourceModifiedMs?: number | null;
   engine: "anydoc" | "copy" | "anytomd" | "mineru";
   status: JobStatus;
-  outputPath?: string;
-  error?: string;
-  errorCode?: string;
-  errorTitle?: string;
-  errorSuggestion?: string;
-  mineruState?: string;
-  mineruExtractedPages?: number;
-  mineruTotalPages?: number;
-  mineruStartedAt?: string;
+  outputPath?: string | null;
+  error?: string | null;
+  errorCode?: string | null;
+  errorTitle?: string | null;
+  errorSuggestion?: string | null;
+  mineruBatchId?: string | null;
+  mineruDataId?: string | null;
+  mineruState?: string | null;
+  mineruExtractedPages?: number | null;
+  mineruTotalPages?: number | null;
+  mineruStartedAt?: string | null;
   updatedAt: string;
-  tagJobId?: string;
-  tagStatus?: TagJobStatus;
+  tagJobId?: string | null;
+  tagStatus?: TagJobStatus | null;
 }
 
 export type TagJobStatus = "queued" | "reading" | "writing" | "completed" | "failed" | "outdated" | "cancelled";
@@ -97,13 +99,13 @@ export interface TagJobRecord {
   markdownPath: string;
   relativePath: string;
   status: TagJobStatus;
-  contentHash?: string;
+  contentHash?: string | null;
   schemaHash: string;
-  resultJson?: string;
-  error?: string;
-  errorCode?: string;
-  errorTitle?: string;
-  errorSuggestion?: string;
+  resultJson?: string | null;
+  error?: string | null;
+  errorCode?: string | null;
+  errorTitle?: string | null;
+  errorSuggestion?: string | null;
   readBytes: number;
   totalBytes: number;
   apiCalls: number;
@@ -158,7 +160,7 @@ export interface HealthCheck {
   title: string;
   level: HealthLevel;
   detail: string;
-  suggestion?: string;
+  suggestion?: string | null;
 }
 
 export interface HealthReport {

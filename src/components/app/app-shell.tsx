@@ -1,4 +1,4 @@
-import { t, translate } from "@/i18n";
+import { getLocale, t, translate } from "@/i18n";
 import { useState, type RefObject, type ReactNode } from "react";
 import {
   BookOpenText,
@@ -119,7 +119,9 @@ export function AppShell({
             placeholder={t("搜索任务或执行命令")}
             aria-label={t("搜索任务")}
           />
-          <kbd className="shrink-0 rounded border bg-muted px-1.5 py-0.5 text-[9px] text-muted-foreground max-[820px]:hidden">Ctrl K</kbd>
+          <kbd className="shrink-0 rounded border bg-muted px-1.5 py-0.5 text-[9px] text-muted-foreground max-[820px]:hidden">
+            {typeof navigator !== "undefined" && navigator.userAgent.includes("Mac") ? "⌘ K" : "Ctrl K"}
+          </kbd>
         </label>
 
         <div className="flex items-center justify-end gap-1.5 px-3 max-[900px]:px-2">
@@ -144,26 +146,29 @@ export function AppShell({
             {navigation.map(({ id, label, icon: Icon }) => {
               const active = activeView === id;
               const count = id === "tasks" ? taskCount : id === "tagging" ? tagJobCount : 0;
+              const navButton = (
+                <button
+                  type="button"
+                  aria-label={translate(label)}
+                  onClick={() => onViewChange(id)}
+                  className={cn(
+                    "flex h-8 w-full items-center gap-2 rounded-md px-2.5 text-left text-xs outline-none transition-colors focus-visible:ring-2 focus-visible:ring-ring",
+                    sidebarCollapsed && "justify-center px-0",
+                    active ? "bg-[var(--selection)] font-medium text-foreground shadow-[inset_0_0_0_1px_color-mix(in_srgb,var(--border)_65%,transparent)]" : "text-muted-foreground hover:bg-accent hover:text-foreground",
+                  )}
+                  aria-current={active ? "page" : undefined}
+                >
+                  <Icon className="size-3.5 shrink-0" />
+                  {!sidebarCollapsed && <span className="truncate">{translate(label)}</span>}
+                  {!sidebarCollapsed && count > 0 && <span className="ml-auto rounded px-1.5 py-0.5 text-[10px] tabular-nums text-muted-foreground">{count}</span>}
+                </button>
+              );
+              if (!sidebarCollapsed) return <div key={id}>{navButton}</div>;
+              const countSuffix = count > 0 ? (getLocale() === "zh-CN" ? `（${count}）` : ` (${count})`) : "";
               return (
                 <Tooltip key={id}>
-                  <TooltipTrigger asChild>
-                    <button
-                      type="button"
-                      aria-label={translate(label)}
-                      onClick={() => onViewChange(id)}
-                      className={cn(
-                        "flex h-8 w-full items-center gap-2 rounded-md px-2.5 text-left text-xs outline-none transition-colors focus-visible:ring-2 focus-visible:ring-ring",
-                        sidebarCollapsed && "justify-center px-0",
-                        active ? "bg-[var(--selection)] font-medium text-foreground shadow-[inset_0_0_0_1px_color-mix(in_srgb,var(--border)_65%,transparent)]" : "text-muted-foreground hover:bg-accent hover:text-foreground",
-                      )}
-                      aria-current={active ? "page" : undefined}
-                    >
-                      <Icon className="size-3.5 shrink-0" />
-                      {!sidebarCollapsed && <span className="truncate">{translate(label)}</span>}
-                      {!sidebarCollapsed && count > 0 && <span className="ml-auto rounded px-1.5 py-0.5 text-[10px] tabular-nums text-muted-foreground">{count}</span>}
-                    </button>
-                  </TooltipTrigger>
-                  {sidebarCollapsed && <TooltipContent side="right">{translate(label)}{count > 0 ? `（${count}）` : ""}</TooltipContent>}
+                  <TooltipTrigger asChild>{navButton}</TooltipTrigger>
+                  <TooltipContent side="right">{translate(label)}{countSuffix}</TooltipContent>
                 </Tooltip>
               );
             })}

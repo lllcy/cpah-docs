@@ -274,6 +274,14 @@ impl AppState {
         self.classification_paused.store(paused, Ordering::Relaxed);
     }
 
+    pub fn cancel_all_profiles(&self) {
+        if let Ok(controls) = self.profile_controls.lock() {
+            for control in controls.values() {
+                control.cancel();
+            }
+        }
+    }
+
     pub fn profile_control(&self, profile_id: &str) -> Option<ProfileRuntimeControl> {
         self.profile_controls
             .lock()

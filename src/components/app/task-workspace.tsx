@@ -1,5 +1,5 @@
 import { t, translate, getLocale } from "@/i18n";
-import { useMemo } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowUpRight,
   FileText,
@@ -20,7 +20,7 @@ import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
 import type { TagJobStatus, TaskRecord, WatchProfile } from "@/types";
 
-function TagStatus({ status }: { status?: TagJobStatus }) {
+function TagStatus({ status }: { status?: TagJobStatus | null }) {
   if (!status) return <span className="text-[10px] text-muted-foreground">{t("未启用")}</span>;
   const meta = tagStatusMeta[status];
   return <span className={cn("inline-flex items-center gap-1 text-[10px]", meta.tone === "active" && "text-primary", meta.tone === "success" && "text-success", meta.tone === "danger" && "text-destructive", meta.tone === "neutral" && "text-muted-foreground")}><span className="size-1.5 rounded-full bg-current" />{translate(meta.label)}</span>;
@@ -157,7 +157,7 @@ function TaskInspector({
         {task.error && (
           <div className="mt-5 rounded-md border border-destructive/25 bg-destructive/5 px-3 py-2.5 text-[11px] leading-5 text-destructive">
             <p className="font-medium">{(task.errorTitle ? translate(task.errorTitle) : undefined) ?? t("任务执行失败")}</p>
-            <p className="mt-1 text-destructive/85">{task.errorSuggestion && translate(task.errorSuggestion)}</p>
+            {task.errorSuggestion && <p className="mt-1 text-destructive/85">{translate(task.errorSuggestion)}</p>}
             <details className="mt-2"><summary className="cursor-pointer text-[10px]">{t("技术详情")}</summary><p className="mt-1 break-all text-[10px] opacity-80">{task.error}</p></details>
           </div>
         )}
@@ -204,6 +204,21 @@ export function TaskWorkspace({
   pausing,
   onTogglePaused,
 }: TaskWorkspaceProps) {
+  const TASK_ROW_HEIGHT = 50;
+  const listViewportRef = useRef<HTMLDivElement>(null);
+  const [scrollTop, setScrollTop] = useState(0);
+  const [viewportHeight, setViewportHeight] = useState(600);
+
+  useEffect(() => {
+    const element = listViewportRef.current;
+    if (!element) return;
+    const observer = new ResizeObserver(() => setViewportHeight(element.clientHeight));
+    observer.observe(element);
+    return () => observer.disconnect();
+  }, []);
+
+  const profileMap = useMemo(() => new Map(profiles.map((profile) => [profile.id, profile])), [profiles]);
+
   const taskCounts = useMemo(() => ({
     all: total,
     pending: tasks.filter((task) => pendingStatuses.includes(task.status)).length,
@@ -220,8 +235,12 @@ export function TaskWorkspace({
     return haystack.includes(normalizedQuery);
   }), [filter, normalizedQuery, tasks, getLocale()]);
 
+  const virtualStart = Math.max(0, Math.floor(scrollTop / TASK_ROW_HEIGHT) - 8);
+  const virtualEnd = Math.min(visibleTasks.length, Math.ceil((scrollTop + viewportHeight) / TASK_ROW_HEIGHT) + 8);
+  const renderedTasks = visibleTasks.slice(virtualStart, Math.max(virtualStart, virtualEnd));
+
   const selectedTask = tasks.find((task) => task.id === selectedTaskId) ?? null;
-  const selectedProfile = profiles.find((profile) => profile.id === selectedTask?.profileId);
+  const selectedProfile = selectedTask ? profileMap.get(selectedTask.profileId) : undefined;
   const selectedRetrying = selectedTask ? retryingIds.has(selectedTask.id) : false;
 
   return (
@@ -243,6 +262,7 @@ export function TaskWorkspace({
               <button
                 key={item.id}
                 type="button"
+                aria-pressed={filter === item.id}
                 onClick={() => onFilterChange(item.id)}
                 className={cn(
                   "h-6 rounded px-2 text-[10px] outline-none transition focus-visible:ring-2 focus-visible:ring-ring",
@@ -272,9 +292,9 @@ export function TaskWorkspace({
           </div>
         </div>
 
-        <div className="absolute inset-x-0 bottom-0 top-[98px] min-h-0 min-w-0 overflow-auto">
+        <div ref={listViewportRef} onScroll={(event) => setScrollTop(event.currentTarget.scrollTop)} className="absolute inset-x-0 bottom-0 top-[98px] min-h-0 min-w-0 overflow-auto">
           <div className="min-w-[684px]">
-            <div className="grid min-h-10 grid-cols-[minmax(210px,1fr)_108px_64px_132px_138px] items-center border-b bg-[var(--table-head)] px-4 text-[10px] font-medium uppercase tracking-[0.04em] text-muted-foreground">
+            <div className="sticky top-0 z-10 grid min-h-10 grid-cols-[minmax(210px,1fr)_108px_64px_132px_138px] items-center border-b bg-[var(--table-head)] px-4 text-[10px] font-medium uppercase tracking-[0.04em] text-muted-foreground">
               <span>{t("文件名")}</span><span>{t("来源")}</span><span>{t("更新")}</span><span>{t("转换状态")}</span><span>{t("分类状态")}</span>
             </div>
 
@@ -286,34 +306,39 @@ export function TaskWorkspace({
                 <p className="text-xs font-medium">{query ? t("没有匹配的任务") : t("这里还没有任务")}</p>
                 <p className="mt-1 text-[11px] text-muted-foreground">{query ? t("尝试更换关键词或状态筛选。") : t("把支持的文档放入监控目录后会自动出现。")}</p>
               </div>
-            ) : visibleTasks.map((task) => {
-              const profile = profiles.find((item) => item.id === task.profileId);
-              const selected = task.id === selectedTaskId;
-              return (
-                <button
-                  key={task.id}
-                  type="button"
-                  onClick={() => onSelectTask(task.id)}
-                  className={cn(
-                    "grid h-[50px] w-full grid-cols-[minmax(210px,1fr)_108px_64px_132px_138px] items-center border-b px-4 text-left text-xs outline-none transition-colors focus-visible:z-10 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
-                    selected ? "bg-[var(--selection)]" : "hover:bg-accent/70",
-                  )}
-                  aria-pressed={selected}
-                >
-                  <span className="flex min-w-0 items-center gap-2.5">
-                    <span className="flex size-7 shrink-0 items-center justify-center rounded-md border bg-card text-muted-foreground shadow-xs"><FileText className="size-3.5" /></span>
-                    <span className="min-w-0">
-                      <span className="block truncate font-medium" title={taskFileName(task)}>{taskFileName(task)}</span>
-                      <span className="mt-0.5 block truncate text-[10px] text-muted-foreground">{taskDirectory(task)}</span>
-                    </span>
-                  </span>
-                  <span className="truncate pr-3 text-[11px] text-muted-foreground" title={profile?.name}><Folder className="mr-1 inline size-3 -translate-y-px" />{profile?.name ?? t("未知")}</span>
-                  <span className="text-[10px] tabular-nums text-muted-foreground">{formatUpdatedAt(task.updatedAt).split(" ").at(-1)}</span>
-                  <TaskStatus status={task.status} />
-                  <TaskTagStatus task={task} />
-                </button>
-              );
-            })}
+            ) : (
+              <div className="relative" style={{ height: visibleTasks.length * TASK_ROW_HEIGHT }}>
+                {renderedTasks.map((task, offset) => {
+                  const profile = profileMap.get(task.profileId);
+                  const selected = task.id === selectedTaskId;
+                  return (
+                    <button
+                      key={task.id}
+                      type="button"
+                      onClick={() => onSelectTask(task.id)}
+                      style={{ top: (virtualStart + offset) * TASK_ROW_HEIGHT, height: TASK_ROW_HEIGHT }}
+                      className={cn(
+                        "absolute left-0 right-0 grid w-full grid-cols-[minmax(210px,1fr)_108px_64px_132px_138px] items-center border-b px-4 text-left text-xs outline-none transition-colors focus-visible:z-10 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
+                        selected ? "bg-[var(--selection)]" : "hover:bg-accent/70",
+                      )}
+                      aria-pressed={selected}
+                    >
+                      <span className="flex min-w-0 items-center gap-2.5">
+                        <span className="flex size-7 shrink-0 items-center justify-center rounded-md border bg-card text-muted-foreground shadow-xs"><FileText className="size-3.5" /></span>
+                        <span className="min-w-0">
+                          <span className="block truncate font-medium" title={taskFileName(task)}>{taskFileName(task)}</span>
+                          <span className="mt-0.5 block truncate text-[10px] text-muted-foreground">{taskDirectory(task)}</span>
+                        </span>
+                      </span>
+                      <span className="truncate pr-3 text-[11px] text-muted-foreground" title={profile?.name}><Folder className="mr-1 inline size-3 -translate-y-px" />{profile?.name ?? t("未知")}</span>
+                      <span className="text-[10px] tabular-nums text-muted-foreground">{formatUpdatedAt(task.updatedAt).split(" ").at(-1)}</span>
+                      <TaskStatus status={task.status} />
+                      <TaskTagStatus task={task} />
+                    </button>
+                  );
+                })}
+              </div>
+            )}
           </div>
         </div>
       </section>
@@ -324,7 +349,7 @@ export function TaskWorkspace({
 
       {inspectorOpen && (
         <div className="fixed inset-0 z-40 hidden bg-black/20 backdrop-blur-[1px] max-[1180px]:block" onMouseDown={onCloseInspector}>
-          <aside className="ml-auto h-full w-[340px] max-w-[84vw] border-l bg-[var(--inspector)] shadow-[-12px_0_36px_rgba(0,0,0,0.16)]" onMouseDown={(event) => event.stopPropagation()}>
+          <aside role="dialog" aria-modal="true" aria-label={t("任务详情")} className="ml-auto h-full w-[340px] max-w-[84vw] border-l bg-[var(--inspector)] shadow-[-12px_0_36px_rgba(0,0,0,0.16)]" onMouseDown={(event) => event.stopPropagation()}>
             <TaskInspector task={selectedTask} profile={selectedProfile} retrying={selectedRetrying} onRetry={onRetry} onOpenResult={onOpenResult} onClose={onCloseInspector} />
           </aside>
         </div>

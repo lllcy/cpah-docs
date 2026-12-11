@@ -1,4 +1,4 @@
-import { t, translate } from "@/i18n";
+import { getLocale, t, translate } from "@/i18n";
 import {
   ArrowRight,
   Check,
@@ -67,7 +67,11 @@ function FormatList({
             </div>
           </div>
           <p className="text-[10px] leading-4 text-muted-foreground max-[900px]:col-start-1">{enabled ? translate(note) : t("已停用：不会扫描或加入转换队列")}</p>
-          <Switch checked={enabled} onCheckedChange={(checked) => onToggleExtensions(extensions, checked)} aria-label={`${enabled ? t("停用") : t("启用")}${translate(name)}`} />
+          <Switch
+            checked={enabled}
+            onCheckedChange={(checked) => onToggleExtensions(extensions, checked)}
+            aria-label={getLocale() === "zh-CN" ? `${enabled ? t("停用") : t("启用")}${translate(name)}` : `${enabled ? t("停用") : t("启用")} ${translate(name)}`}
+          />
         </div>
       );})}
     </div>
