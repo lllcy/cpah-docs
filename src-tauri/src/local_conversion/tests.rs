@@ -356,6 +356,7 @@ fn pdf_only_requests_ocr_for_scanned_or_mixed_content() {
     let result = artifact(&path);
     assert!(result.markdown.contains("Local PDF fixture"));
     assert!(result.assets.is_empty());
+    assert!(result.warnings.is_empty());
     for (pages, expected) in [(vec![true], vec![1]), (vec![false, true], vec![2])] {
         write_pdf(&path, &pages);
         match convert(&path).unwrap() {
@@ -408,7 +409,7 @@ fn qpdf_local_chunks_keep_all_pages_once_and_in_original_order() {
         previous = position;
     }
     assert!(result.assets.is_empty());
-    assert_eq!(result.warnings.len(), 1);
+    assert!(result.warnings.is_empty());
 }
 
 #[test]

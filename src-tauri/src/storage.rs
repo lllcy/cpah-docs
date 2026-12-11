@@ -95,6 +95,7 @@ impl Storage {
                engine TEXT NOT NULL,
                status TEXT NOT NULL,
                output_path TEXT,
+               output_hash TEXT,
                error TEXT,
                mineru_batch_id TEXT,
                mineru_data_id TEXT,
@@ -161,6 +162,7 @@ impl Storage {
             ("mineru_total_pages", "INTEGER"),
             ("mineru_started_at", "TEXT"),
             ("ocr_required_hash", "TEXT"),
+            ("output_hash", "TEXT"),
         ] {
             ensure_column(&connection, "tasks", name, declaration)?;
         }
@@ -282,6 +284,7 @@ impl Storage {
                engine=excluded.engine,
                status=excluded.status,
                output_path=excluded.output_path,
+               output_hash=NULL,
                error=NULL,
                mineru_batch_id=NULL,
                mineru_data_id=NULL,
@@ -396,6 +399,7 @@ impl Storage {
                engine=excluded.engine,
                status=excluded.status,
                output_path=excluded.output_path,
+               output_hash=NULL,
                error=NULL,
                mineru_batch_id=NULL,
                mineru_data_id=NULL,
@@ -445,6 +449,15 @@ impl Storage {
         connection.execute(
             "UPDATE tasks SET status=?2, error=?3, updated_at=?4 WHERE id=?1",
             params![id, status.as_str(), error, Utc::now().to_rfc3339()],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_output_hash(&self, id: &str, output_hash: &str) -> Result<()> {
+        let connection = self.open()?;
+        connection.execute(
+            "UPDATE tasks SET output_hash=?2 WHERE id=?1",
+            params![id, output_hash],
         )?;
         Ok(())
     }
@@ -853,7 +866,7 @@ impl Storage {
                         source_size, source_modified_ms, engine,
                         status, output_path, error, mineru_batch_id, mineru_data_id,
                         mineru_state, mineru_extracted_pages, mineru_total_pages,
-                        mineru_started_at, updated_at
+                        mineru_started_at, updated_at, output_hash
                  FROM tasks WHERE id=?1",
                 [id],
                 map_task,
@@ -870,7 +883,7 @@ impl Storage {
                         source_size, source_modified_ms, engine,
                         status, output_path, error, mineru_batch_id, mineru_data_id,
                         mineru_state, mineru_extracted_pages, mineru_total_pages,
-                        mineru_started_at, updated_at
+                        mineru_started_at, updated_at, output_hash
                  FROM tasks WHERE source_path=?1",
                 [source_path],
                 map_task,
@@ -886,7 +899,7 @@ impl Storage {
                     source_size, source_modified_ms, engine,
                     status, output_path, error, mineru_batch_id, mineru_data_id,
                     mineru_state, mineru_extracted_pages, mineru_total_pages,
-                    mineru_started_at, updated_at
+                    mineru_started_at, updated_at, output_hash
              FROM tasks ORDER BY updated_at DESC LIMIT ?1",
         )?;
         let rows = statement.query_map([limit as i64], map_task)?;
@@ -952,7 +965,7 @@ impl Storage {
                     source_size, source_modified_ms, engine,
                     status, output_path, error, mineru_batch_id, mineru_data_id,
                     mineru_state, mineru_extracted_pages, mineru_total_pages,
-                    mineru_started_at, updated_at
+                    mineru_started_at, updated_at, output_hash
              FROM tasks WHERE profile_id=?1",
         )?;
         let rows = statement.query_map([profile_id], map_task)?;
@@ -972,7 +985,7 @@ impl Storage {
                     source_size, source_modified_ms, engine,
                     status, output_path, error, mineru_batch_id, mineru_data_id,
                     mineru_state, mineru_extracted_pages, mineru_total_pages,
-                    mineru_started_at, updated_at
+                    mineru_started_at, updated_at, output_hash
              FROM tasks WHERE status IN ({placeholders}) ORDER BY updated_at ASC"
         );
         let connection = self.open()?;
@@ -1344,6 +1357,7 @@ fn map_task(row: &rusqlite::Row<'_>) -> rusqlite::Result<TaskRecord> {
             rusqlite::Error::FromSqlConversionFailure(8, rusqlite::types::Type::Text, error.into())
         })?,
         output_path: row.get(9)?,
+        output_hash: row.get(18)?,
         error,
         error_code: guidance.as_ref().map(|value| value.code.to_string()),
         error_title: guidance.as_ref().map(|value| value.title.to_string()),
@@ -1429,6 +1443,7 @@ fn map_visible_mineru_part(row: &rusqlite::Row<'_>) -> rusqlite::Result<TaskReco
         source_modified_ms: row.get(21)?,
         engine: ConversionEngine::Mineru,
         output_path: None,
+        output_hash: None,
         tag_job_id: None,
         tag_status: None,
     })
@@ -1632,6 +1647,7 @@ mod tests {
 
         for expected in [
             "ocr_required_hash",
+            "output_hash",
             "source_size",
             "source_modified_ms",
             "mineru_state",

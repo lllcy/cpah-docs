@@ -988,11 +988,13 @@ async fn process_path(
                         .context("Markdown 任务缺少输出路径")?;
                     let profile = profile.clone();
                     let write_permit = control.write_permit().await?;
-                    tokio::task::spawn_blocking(move || {
+                    let output_hash = tokio::task::spawn_blocking(move || -> Result<String> {
                         let _write_permit = write_permit;
-                        copy_markdown(&profile, &source, &output)
+                        let written = copy_markdown(&profile, &source, &output)?;
+                        sha256_file(&written)
                     })
                     .await??;
+                    state.storage.set_output_hash(&task.id, &output_hash)?;
                 } else {
                     let conversion_control = control.clone();
                     let outcome = tokio::task::spawn_blocking(move || {
@@ -1043,11 +1045,13 @@ async fn process_path(
                     let profile = profile.clone();
                     let task_for_write = task.clone();
                     let write_permit = control.write_permit().await?;
-                    tokio::task::spawn_blocking(move || {
+                    let output_hash = tokio::task::spawn_blocking(move || -> Result<String> {
                         let _write_permit = write_permit;
-                        write_artifact(&profile, &task_for_write, artifact)
+                        let written = write_artifact(&profile, &task_for_write, artifact)?;
+                        sha256_file(&written)
                     })
                     .await??;
+                    state.storage.set_output_hash(&task.id, &output_hash)?;
                 }
                 Ok(true)
             }
@@ -1262,11 +1266,13 @@ async fn run_mineru(
     let task = task.clone();
     let task_id = task.id.clone();
     let write_permit = control.write_permit().await?;
-    tokio::task::spawn_blocking(move || {
+    let output_hash = tokio::task::spawn_blocking(move || -> Result<String> {
         let _write_permit = write_permit;
-        write_staged_mineru_artifact(&profile, &task, &stage_dir)
+        let written = write_staged_mineru_artifact(&profile, &task, &stage_dir)?;
+        sha256_file(&written)
     })
     .await??;
+    state.storage.set_output_hash(&task_id, &output_hash)?;
     let work_dir = parent_work_dir(state, &task_id);
     let cleanup = tokio::task::spawn_blocking(move || {
         if work_dir.exists() {
@@ -1616,11 +1622,15 @@ async fn try_finalize_mineru_parent(state: &AppState, parent_task_id: &str) -> R
         let profile_for_write = profile.clone();
         let parent_for_write = parent.clone();
         let write_permit = control.write_permit().await?;
-        tokio::task::spawn_blocking(move || {
+        let output_hash = tokio::task::spawn_blocking(move || -> Result<String> {
             let _write_permit = write_permit;
-            write_multipart_artifact(&profile_for_write, &parent_for_write, &staged)
+            let written = write_multipart_artifact(&profile_for_write, &parent_for_write, &staged)?;
+            sha256_file(&written)
         })
         .await??;
+        state
+            .storage
+            .set_output_hash(parent_task_id, &output_hash)?;
         state
             .storage
             .set_status(parent_task_id, JobStatus::Completed, None)?;
@@ -1849,11 +1859,14 @@ async fn resume_mineru(
             let profile_for_write = profile.clone();
             let task_for_write = task.clone();
             let write_permit = control.write_permit().await?;
-            tokio::task::spawn_blocking(move || {
+            let output_hash = tokio::task::spawn_blocking(move || -> Result<String> {
                 let _write_permit = write_permit;
-                write_staged_mineru_artifact(&profile_for_write, &task_for_write, &stage_dir)
+                let written =
+                    write_staged_mineru_artifact(&profile_for_write, &task_for_write, &stage_dir)?;
+                sha256_file(&written)
             })
             .await??;
+            state.storage.set_output_hash(&task.id, &output_hash)?;
             state
                 .storage
                 .set_status(&task.id, JobStatus::Completed, None)?;
@@ -2371,7 +2384,9 @@ mod tests {
         assert!(task.error.is_none());
         let output = output_path(&profile, &source).unwrap();
         let markdown = std::fs::read_to_string(output).unwrap();
-        assert!(markdown.contains("converter: anydoc"));
+        assert!(markdown.starts_with("---\nsource: "));
+        assert!(!markdown.contains("converter:"));
+        assert!(!markdown.contains("warnings:"));
         if let Ok(expected) = std::env::var("CPAHDOCS_DOC_EXPECTED") {
             assert!(markdown.contains(&expected));
         }
@@ -2406,7 +2421,11 @@ mod tests {
         assert_eq!(task.engine, ConversionEngine::Anydoc);
         let output = output_path(&profile, &source).unwrap();
         let markdown = std::fs::read_to_string(&output).unwrap();
-        assert!(markdown.contains("converter: anydoc"));
+        assert!(markdown.starts_with("---\nsource: \"document.docx\"\n---\n"));
+        assert!(!markdown.contains("source_sha256:"));
+        assert!(!markdown.contains("converter:"));
+        assert!(!markdown.contains("converted_at:"));
+        assert!(!markdown.contains("warnings:"));
         assert!(
             markdown.contains("document.assets/asset-0000.png"),
             "{markdown}"
@@ -2661,7 +2680,9 @@ mod tests {
         assert_eq!(task.status, JobStatus::Completed, "{:?}", task.error);
         assert_eq!(task.engine, ConversionEngine::Mineru);
         let markdown = std::fs::read_to_string(output_path(&profile, &source).unwrap()).unwrap();
-        assert!(markdown.contains("converter: mineru"));
+        assert!(markdown.starts_with("---\nsource: "));
+        assert!(!markdown.contains("converter:"));
+        assert!(!markdown.contains("warnings:"));
         assert!(markdown.contains("Both pages converted"));
         assert_eq!(semaphore.available_permits(), 1);
     }

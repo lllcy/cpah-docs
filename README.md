@@ -83,15 +83,14 @@ Example classification frontmatter:
 
 ```yaml
 ---
-source: example.pdf
-converter: mineru
+source: "example.pdf"
 cpah_categories:
   - Training
   - Audit
 ---
 ```
 
-Other valid YAML fields, comments, document body, UTF-8 BOM and newline style are preserved. Invalid YAML or files modified during classification are not overwritten. Markdown is copied unchanged until optional classification updates its categories.
+Converted documents only write `source` in YAML frontmatter (plus `cpah_categories` once classified). When conversion encounters real issues (such as missing embedded images or decoding/cell errors), a deduplicated, bounded summary is appended at the end of the Markdown body and recorded in logs instead of cluttering YAML frontmatter. Other valid YAML fields, comments, document body, UTF-8 BOM and newline style are preserved. Invalid YAML or files modified during classification are not overwritten. Markdown is copied unchanged until optional classification updates its categories.
 
 For compatibility, the built-in fallback category remains the literal **`未分类`** in YAML and model responses. Its English display name is **Unclassified**. Switching the interface language does not migrate this value or translate your custom categories.
 
@@ -116,12 +115,12 @@ The entire import is validated before changes are applied. New categories are ap
 
 | Type | Protocol and behavior |
 | --- | --- |
-| Language model (default) | OpenAI-compatible Chat Completions with tool calling. The model reads document chunks and submits categories using the provided tools. |
+| Language model (default) | OpenAI-compatible Chat Completions with tool calling. The model reads Markdown body chunks (with leading YAML frontmatter stripped and the source path passed separately) and submits categories using the provided tools. |
 | Decision model | System One-compatible service. Jev example: `https://api.typesafe.ai/v1`, model `jev-latest`. Alibaba Bailian example: `https://<workspace-id>.cn-beijing.maas.aliyuncs.com/compatible-mode/v1`, model `decision-model-preview`. Complete `/systemone` URLs are also accepted. |
 
 One model connection is saved at a time. Leaving an API key blank keeps the existing key. Saving or testing a connection does not start stopped classification queues. Old configurations without a model type use the language-model mode.
 
-Decision models receive at most the first 32 KiB of Markdown, excluding existing `cpah_categories`; longer documents are marked truncated. Single-category mode supports up to 254 custom categories plus the fallback. Multiple-category mode uses one `noul` question per category, up to 16 per batch, and selects matches above 0.5 probability. This threshold is a selection rule, not an accuracy guarantee. Files are updated only after all batches succeed and responses pass validation.
+Decision models receive at most the first 32 KiB of Markdown body (with leading YAML frontmatter stripped while passing the source path separately); longer documents are marked truncated. Single-category mode supports up to 254 custom categories plus the fallback. Multiple-category mode uses one `noul` question per category, up to 16 per batch, and selects matches above 0.5 probability. This threshold is a selection rule, not an accuracy guarantee. Files are updated only after all batches succeed and responses pass validation.
 
 ## Privacy and data
 

@@ -23,6 +23,7 @@ struct VerifiedSource {
     hash: String,
     size: i64,
     modified_ms: i64,
+    output_hash: String,
 }
 
 struct VerifiedCopy {
@@ -51,14 +52,15 @@ impl Storage {
             connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         for (id, output, source) in &migration.completed {
             transaction.execute(
-                "UPDATE tasks SET output_path=?2, source_hash=?3, source_size=?4,
-                 source_modified_ms=?5 WHERE id=?1",
+                "UPDATE tasks SET output_path=?2, output_hash=COALESCE(output_hash, ?6),
+                 source_hash=?3, source_size=?4, source_modified_ms=?5 WHERE id=?1",
                 params![
                     id,
                     output.to_string_lossy(),
                     source.hash,
                     source.size,
-                    source.modified_ms
+                    source.modified_ms,
+                    source.output_hash,
                 ],
             )?;
         }
@@ -66,7 +68,7 @@ impl Storage {
         for (id, output) in &migration.reconvert {
             transaction.execute("DELETE FROM mineru_parts WHERE parent_task_id=?1", [id])?;
             transaction.execute(
-                "UPDATE tasks SET output_path=?2, status='queued', error=NULL,
+                "UPDATE tasks SET output_path=?2, output_hash=NULL, status='queued', error=NULL,
                  mineru_batch_id=NULL, mineru_data_id=NULL, mineru_state=NULL,
                  mineru_extracted_pages=NULL, mineru_total_pages=NULL, mineru_started_at=NULL,
                  updated_at=?3 WHERE id=?1",
@@ -237,7 +239,10 @@ fn verify_task(
     let source_known = task.source_hash.is_some();
     let verified = if is_markdown(&source) {
         copy.hash == hash
-            || (source_known && (copy.matches_original || tagged_hash == Some(copy.hash.as_str())))
+            || (source_known
+                && (copy.matches_original
+                    || task.output_hash.as_deref() == Some(copy.hash.as_str())
+                    || tagged_hash == Some(copy.hash.as_str())))
     } else if source_known && copy.matches_original {
         true
     } else {
@@ -245,14 +250,22 @@ fn verify_task(
         let yaml =
             frontmatter_yaml(markdown.trim_start_matches('\u{feff}')).context("缺少转换元数据")?;
         let frontmatter: serde_yaml_ng::Value = serde_yaml_ng::from_str(yaml)?;
-        frontmatter
-            .get("source_sha256")
+        let source_matches = frontmatter
+            .get("source")
             .and_then(serde_yaml_ng::Value::as_str)
-            == Some(hash.as_str())
-            && frontmatter
-                .get("source")
-                .and_then(serde_yaml_ng::Value::as_str)
-                .is_some_and(|relative| Path::new(relative) == Path::new(&task.relative_path))
+            .is_some_and(|relative| Path::new(relative) == Path::new(&task.relative_path));
+        let hash_matches = match frontmatter.get("source_sha256") {
+            Some(serde_yaml_ng::Value::String(frontmatter_hash)) => {
+                frontmatter_hash == hash.as_str()
+            }
+            Some(_) => false,
+            None => {
+                source_known
+                    && (task.output_hash.as_deref() == Some(copy.hash.as_str())
+                        || tagged_hash == Some(copy.hash.as_str()))
+            }
+        };
+        source_matches && hash_matches
     };
     ensure!(verified, "无法确认 Markdown 对应当前源文件");
     let current = fs::metadata(&source)?;
@@ -265,6 +278,7 @@ fn verify_task(
             hash,
             size: metadata.len() as i64,
             modified_ms: modified.duration_since(UNIX_EPOCH)?.as_millis() as i64,
+            output_hash: copy.hash.clone(),
         },
         copy,
     ))
