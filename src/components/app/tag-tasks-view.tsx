@@ -146,8 +146,16 @@ export function TagTasksView({ jobs, total, profiles, filter, onFilterChange, qu
       .toLowerCase()
       .includes(normalizedQuery);
   }), [filter, jobs, normalizedQuery, profileMap]);
-  const virtualStart = Math.max(0, Math.floor(scrollTop / TAG_ROW_HEIGHT) - 8);
-  const virtualEnd = Math.min(visible.length, Math.ceil((scrollTop + viewportHeight) / TAG_ROW_HEIGHT) + 8);
+
+  useEffect(() => {
+    if (listViewportRef.current) listViewportRef.current.scrollTop = 0;
+    setScrollTop(0);
+  }, [filter, normalizedQuery]);
+
+  const maxScrollTop = Math.max(0, visible.length * TAG_ROW_HEIGHT - viewportHeight);
+  const clampedScrollTop = Math.min(scrollTop, maxScrollTop);
+  const virtualStart = Math.max(0, Math.floor(clampedScrollTop / TAG_ROW_HEIGHT) - 8);
+  const virtualEnd = Math.min(visible.length, Math.ceil((clampedScrollTop + viewportHeight) / TAG_ROW_HEIGHT) + 8);
   const renderedJobs = visible.slice(virtualStart, Math.max(virtualStart, virtualEnd));
   const selected = jobs.find((job) => job.id === selectedId) ?? null;
   const profile = selected ? profileMap.get(selected.profileId) : undefined;

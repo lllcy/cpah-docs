@@ -15,7 +15,9 @@ import {
   pendingStatuses,
   profileSignature,
   profilesReadyToSave,
+  reconcileRefreshedSettings,
   settingsSaveSignature,
+  taggingSignature,
   previewDashboard,
   previewMode,
   useThemeMode,
@@ -57,6 +59,7 @@ export default function App() {
   const [query, setQuery] = useState("");
   const [token, setToken] = useState("");
   const [loading, setLoading] = useState(true);
+  const [settingsInitialized, setSettingsInitialized] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
   const [savingSettings, setSavingSettings] = useState(false);
   const [removingProfileId, setRemovingProfileId] = useState<string | null>(null);
@@ -82,8 +85,15 @@ export default function App() {
   const savingSettingsRef = useRef(false);
   const removingProfileIdRef = useRef<string | null>(null);
   const initialViewResolvedRef = useRef(false);
-  const refreshSeqRef = useRef(0);
+  const settingsInitializedRef = useRef(false);
+  const settingsRef = useRef<AppSettings>(emptySettings);
+  const persistedSettingsRef = useRef<AppSettings>(emptySettings);
+  const nextRefreshSeqRef = useRef(0);
+  const lastAppliedTasksSeqRef = useRef(0);
+  const lastAppliedSettingsSeqRef = useRef(0);
   const { theme, setTheme } = useThemeMode();
+  settingsRef.current = settings;
+  persistedSettingsRef.current = persistedSettings;
 
   useEffect(() => {
     if (previewMode) return;
@@ -95,50 +105,55 @@ export default function App() {
   }, [locale]);
 
   const refresh = useCallback(async (includeSettings = false, forceReloadSettings = false) => {
-    const seq = ++refreshSeqRef.current;
+    const seq = ++nextRefreshSeqRef.current;
     try {
       const dashboard = previewMode ? previewDashboard : await invoke<Dashboard>("get_dashboard");
-      if (seq !== refreshSeqRef.current) return;
-      if (includeSettings) {
-        setPersistedSettings(dashboard.settings);
-        if (forceReloadSettings || (!savingSettingsRef.current && !removingProfileIdRef.current)) {
-          setSettings((current) => {
-            if (forceReloadSettings || !initialViewResolvedRef.current) {
-              return dashboard.settings;
-            }
-            // Only replace local settings if no unsaved profile/extension edits are pending.
-            return settingsSaveSignature(current) === settingsSaveSignature(dashboard.settings)
-              ? dashboard.settings
-              : {
-                  ...current,
-                  monitoringPaused: dashboard.settings.monitoringPaused,
-                  paused: dashboard.settings.paused,
-                  classificationPaused: dashboard.settings.classificationPaused,
-                  mineruConfigured: dashboard.settings.mineruConfigured,
-                  agent: dashboard.settings.agent,
-                };
-          });
-        }
-        setAutoSaveError("");
-        failedAutoSaveSignatureRef.current = null;
-        if (!initialViewResolvedRef.current) {
-          initialViewResolvedRef.current = true;
-          if (dashboard.settings.profiles.length === 0) setActiveView("help");
+      if (includeSettings && seq > lastAppliedSettingsSeqRef.current) {
+        lastAppliedSettingsSeqRef.current = seq;
+        const isInitialLoad = !settingsInitializedRef.current;
+        if (isInitialLoad || forceReloadSettings || (!savingSettingsRef.current && !removingProfileIdRef.current)) {
+          const reconciled = reconcileRefreshedSettings(
+            settingsRef.current,
+            persistedSettingsRef.current,
+            dashboard.settings,
+            { initialLoad: isInitialLoad, forceReload: forceReloadSettings },
+          );
+          settingsRef.current = reconciled.settings;
+          persistedSettingsRef.current = reconciled.persistedSettings;
+          setSettings(reconciled.settings);
+          setPersistedSettings(reconciled.persistedSettings);
+          if (isInitialLoad) {
+            settingsInitializedRef.current = true;
+            setSettingsInitialized(true);
+          }
+          if (isInitialLoad || forceReloadSettings) {
+            setAutoSaveError("");
+            failedAutoSaveSignatureRef.current = null;
+          }
+          if (!initialViewResolvedRef.current) {
+            initialViewResolvedRef.current = true;
+            if (dashboard.settings.profiles.length === 0) setActiveView("help");
+          }
         }
       }
-      setTasks(dashboard.tasks);
-      setTagJobs(dashboard.tagJobs);
-      setTaskTotal(dashboard.taskTotal);
-      setTagJobTotal(dashboard.tagJobTotal);
-      const separator = locale === "zh-CN" ? "；" : "; ";
-      setLoadError([dashboard.runtimeError, dashboard.tagRuntimeError, dashboard.indexRuntimeError].filter(Boolean).map((item) => translate(item!)).join(separator));
-      setConnectionFailed(false);
+      if (seq > lastAppliedTasksSeqRef.current) {
+        lastAppliedTasksSeqRef.current = seq;
+        setTasks(dashboard.tasks);
+        setTagJobs(dashboard.tagJobs);
+        setTaskTotal(dashboard.taskTotal);
+        setTagJobTotal(dashboard.tagJobTotal);
+        const separator = locale === "zh-CN" ? "；" : "; ";
+        setLoadError([dashboard.runtimeError, dashboard.tagRuntimeError, dashboard.indexRuntimeError].filter(Boolean).map((item) => translate(item!)).join(separator));
+        setConnectionFailed(false);
+      }
     } catch (error) {
-      if (seq !== refreshSeqRef.current) return;
-      setLoadError(errorMessage(error));
-      setConnectionFailed(true);
+      if (seq > lastAppliedTasksSeqRef.current) {
+        lastAppliedTasksSeqRef.current = seq;
+        setLoadError(errorMessage(error));
+        setConnectionFailed(true);
+      }
     } finally {
-      if (seq === refreshSeqRef.current) setLoading(false);
+      if (seq >= lastAppliedTasksSeqRef.current) setLoading(false);
     }
   }, [locale]);
 
@@ -242,6 +257,7 @@ export default function App() {
   useEffect(() => {
     if (
       loading ||
+      !settingsInitialized ||
       savingSettings ||
       removingProfileId !== null ||
       !directorySettingsDirty ||
@@ -260,6 +276,7 @@ export default function App() {
     removingProfileId,
     savingSettings,
     settings,
+    settingsInitialized,
   ]);
 
   async function manualRefresh() {
@@ -484,13 +501,18 @@ export default function App() {
   }
 
   async function applyTagging(profileId: string, tagging: TaggingConfig, processExisting: boolean) {
-    if (savingSettingsRef.current || removingProfileIdRef.current) return;
+    if (savingSettingsRef.current || removingProfileIdRef.current) {
+      const message = t("正在保存目录设置，请稍后再试");
+      setNotice({ kind: "error", message });
+      throw new Error(message);
+    }
+    const submittedTagging = taggingSignature(tagging);
     try {
       const saved = previewMode
         ? { ...settings, profiles: settings.profiles.map((profile) => profile.id === profileId ? { ...profile, tagging } : profile) }
         : await invoke<AppSettings>("apply_tagging_config", { profileId, tagging, processExisting });
       setPersistedSettings((current) => mergeAppliedTagging(current, saved, profileId));
-      setSettings((current) => mergeAppliedTagging(current, saved, profileId));
+      setSettings((current) => mergeAppliedTagging(current, saved, profileId, submittedTagging));
       setNotice({ kind: "success", message: tagging.enabled ? (processExisting ? t("分类规则已应用，现有 Markdown 正在排队。") : t("分类规则已应用，仅自动分类新文件。")) : t("该目录的 Agent 文档分类已关闭，待执行任务已取消。") });
       await refresh();
     } catch (error) {

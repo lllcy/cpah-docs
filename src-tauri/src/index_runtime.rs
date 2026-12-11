@@ -47,7 +47,14 @@ async fn run(
         })?;
     let mut watched_roots = Vec::new();
     let mut profile_errors = HashMap::<String, String>::new();
-    if let Err(error) = reload_watches(&state, &mut watcher, &mut watched_roots).await {
+    if let Err(error) = reload_watches(
+        &state,
+        &mut watcher,
+        &mut watched_roots,
+        &mut profile_errors,
+    )
+    .await
+    {
         tracing::error!(error = %format!("{error:#}"), "index watcher initial reload failed");
     }
     rebuild_all(&state, &mut profile_errors).await;
@@ -60,7 +67,7 @@ async fn run(
             Some(message) = receiver.recv() => {
                 match message {
                     IndexRuntimeMessage::Reload => {
-                        if let Err(error) = reload_watches(&state, &mut watcher, &mut watched_roots).await {
+                        if let Err(error) = reload_watches(&state, &mut watcher, &mut watched_roots, &mut profile_errors).await {
                             tracing::error!(error = %format!("{error:#}"), "index watcher reload failed");
                         }
                         let settings = state.settings.read().await.clone();
@@ -70,7 +77,10 @@ async fn run(
                             .filter(|profile| profile.enabled)
                             .map(|profile| profile.id.clone())
                             .collect::<std::collections::HashSet<_>>();
-                        profile_errors.retain(|id, _| active_ids.contains(id));
+                        profile_errors.retain(|key, _| {
+                            let id = key.strip_prefix("watch:").unwrap_or(key);
+                            active_ids.contains(id)
+                        });
                         publish_index_errors(&state, &profile_errors);
                         let now = Instant::now();
                         for profile in settings.profiles.into_iter().filter(|profile| profile.enabled) {
@@ -106,6 +116,7 @@ async fn reload_watches(
     state: &AppState,
     watcher: &mut RecommendedWatcher,
     watched_roots: &mut Vec<PathBuf>,
+    profile_errors: &mut HashMap<String, String>,
 ) -> Result<()> {
     let settings = state.settings.read().await.clone();
     let desired = settings
@@ -129,6 +140,7 @@ async fn reload_watches(
             }
         }
     });
+    profile_errors.retain(|key, _| !key.starts_with("watch:"));
     for (root, profile) in desired {
         if watched_roots.contains(&root) {
             continue;
@@ -137,9 +149,14 @@ async fn reload_watches(
             Ok(()) => watched_roots.push(root),
             Err(error) => {
                 tracing::warn!(profile_id = %profile.id, output_root = %root.display(), error = %error, "index watch registration failed; continuing other profiles");
+                profile_errors.insert(
+                    format!("watch:{}", profile.id),
+                    format!("知识库索引目录监听失败（{}）：{error}", profile.name),
+                );
             }
         }
     }
+    publish_index_errors(state, profile_errors);
     Ok(())
 }
 
@@ -177,7 +194,10 @@ async fn rebuild_all(state: &AppState, profile_errors: &mut HashMap<String, Stri
         .iter()
         .map(|profile| profile.id.clone())
         .collect::<std::collections::HashSet<_>>();
-    profile_errors.retain(|id, _| active_ids.contains(id));
+    profile_errors.retain(|key, _| {
+        let id = key.strip_prefix("watch:").unwrap_or(key);
+        active_ids.contains(id)
+    });
     for profile in profiles {
         rebuild(state, profile, profile_errors).await;
     }

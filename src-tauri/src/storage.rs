@@ -834,6 +834,23 @@ impl Storage {
         Ok(())
     }
 
+    pub fn prepare_interrupted_mineru_parts_for_resume(
+        &self,
+        profile_id: Option<&str>,
+    ) -> Result<usize> {
+        Ok(self.open()?.execute(
+            "UPDATE mineru_parts SET status=?1, error=NULL, updated_at=?2
+             WHERE status IN ('processing', 'downloading')
+               AND mineru_batch_id IS NOT NULL
+               AND (?3 IS NULL OR parent_task_id IN (SELECT id FROM tasks WHERE profile_id=?3))",
+            params![
+                JobStatus::WaitingMineru.as_str(),
+                Utc::now().to_rfc3339(),
+                profile_id,
+            ],
+        )?)
+    }
+
     pub fn claim_resumed_mineru_part(&self, id: &str) -> Result<bool> {
         let updated = self.open()?.execute(
             "UPDATE mineru_parts SET status=?2, error=NULL, updated_at=?3
@@ -854,7 +871,7 @@ impl Storage {
     pub fn has_active_mineru_parts(&self, parent_task_id: &str) -> Result<bool> {
         let count: i64 = self.open()?.query_row(
             "SELECT COUNT(*) FROM mineru_parts
-             WHERE parent_task_id=?1 AND status IN ('uploading', 'processing', 'converting')",
+             WHERE parent_task_id=?1 AND status IN ('uploading', 'processing', 'downloading', 'converting')",
             [parent_task_id],
             |row| row.get(0),
         )?;
@@ -1138,12 +1155,20 @@ impl Storage {
         Ok(())
     }
 
-    pub fn delete_tag_job_by_path(&self, markdown_path: &Path) -> Result<()> {
-        let path_str = markdown_path.to_string_lossy();
-        self.open()?.execute(
-            "DELETE FROM tag_jobs WHERE markdown_path=?1",
-            [path_str.as_ref()],
-        )?;
+    pub fn delete_task_with_tag_job(&self, id: &str, markdown_path: Option<&Path>) -> Result<()> {
+        let mut connection = self.open()?;
+        let transaction =
+            connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        if let Some(path) = markdown_path {
+            let path_str = path.to_string_lossy();
+            transaction.execute(
+                "DELETE FROM tag_jobs WHERE markdown_path=?1",
+                [path_str.as_ref()],
+            )?;
+        }
+        transaction.execute("DELETE FROM mineru_parts WHERE parent_task_id=?1", [id])?;
+        transaction.execute("DELETE FROM tasks WHERE id=?1", [id])?;
+        transaction.commit()?;
         Ok(())
     }
 
@@ -2076,5 +2101,89 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn interrupted_mineru_parts_prepare_for_resume_and_downloading_counts_as_active() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = Storage::new(dir.path().to_path_buf()).unwrap();
+        let profile = WatchProfile {
+            id: "p-resume".to_string(),
+            name: "Resume".to_string(),
+            input_dir: dir.path().join("in").to_string_lossy().to_string(),
+            output_dir: dir.path().join("out").to_string_lossy().to_string(),
+            enabled: true,
+            delete_policy: Default::default(),
+            tagging: Default::default(),
+        };
+        let source = dir.path().join("in").join("big.pdf");
+        let output = dir.path().join("out").join("big.md");
+        let parent = storage
+            .prepare_task(
+                &profile,
+                &source,
+                Path::new("big.pdf"),
+                "hash-resume",
+                10,
+                100,
+                ConversionEngine::Mineru,
+                &output,
+                false,
+            )
+            .unwrap()
+            .unwrap();
+        let plans = vec![
+            PdfPartPlan {
+                index: 1,
+                count: 2,
+                page_start: 1,
+                page_end: 100,
+                mode: MinerUPartMode::PageRanges,
+                input_path: None,
+            },
+            PdfPartPlan {
+                index: 2,
+                count: 2,
+                page_start: 101,
+                page_end: 200,
+                mode: MinerUPartMode::PageRanges,
+                input_path: None,
+            },
+        ];
+        let parts = storage
+            .replace_mineru_parts(&parent.id, "hash-resume", 200, &plans)
+            .unwrap();
+        storage
+            .set_mineru_part_submission(&parts[0].id, "batch-1", "data-1")
+            .unwrap();
+        storage
+            .set_mineru_part_status(&parts[0].id, JobStatus::Processing, None)
+            .unwrap();
+        storage
+            .set_mineru_part_submission(&parts[1].id, "batch-2", "data-2")
+            .unwrap();
+        storage
+            .set_mineru_part_status(&parts[1].id, JobStatus::Downloading, None)
+            .unwrap();
+
+        assert!(storage.has_active_mineru_parts(&parent.id).unwrap());
+
+        // On restart, interrupted parts with batch IDs move atomically to WaitingMineru
+        // while keeping batch/data IDs so claim_resumed_mineru_part claims each once.
+        assert_eq!(
+            storage
+                .prepare_interrupted_mineru_parts_for_resume(Some(&profile.id))
+                .unwrap(),
+            2
+        );
+        assert!(!storage.has_active_mineru_parts(&parent.id).unwrap());
+        assert!(storage.claim_resumed_mineru_part(&parts[0].id).unwrap());
+        assert!(!storage.claim_resumed_mineru_part(&parts[0].id).unwrap());
+        assert!(storage.claim_resumed_mineru_part(&parts[1].id).unwrap());
+        assert!(!storage.claim_resumed_mineru_part(&parts[1].id).unwrap());
+
+        let claimed0 = storage.get_mineru_part(&parts[0].id).unwrap().unwrap();
+        assert_eq!(claimed0.mineru_batch_id.as_deref(), Some("batch-1"));
+        assert_eq!(claimed0.mineru_data_id.as_deref(), Some("data-1"));
     }
 }

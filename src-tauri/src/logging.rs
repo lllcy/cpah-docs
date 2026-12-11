@@ -3,11 +3,13 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use tracing_subscriber::fmt::MakeWriter;
 use tracing_subscriber::{filter::Targets, prelude::*};
 
 const MAX_LOG_BYTES: u64 = 2 * 1024 * 1024;
 const LOG_BACKUPS: usize = 3;
+const ROTATE_RETRY_BACKOFF: Duration = Duration::from_secs(60);
 
 #[derive(Clone)]
 struct RotatingMakeWriter {
@@ -18,6 +20,7 @@ struct RotatingFile {
     directory: PathBuf,
     file: Option<File>,
     bytes: u64,
+    next_rotate_retry: Option<Instant>,
 }
 
 struct RotatingWriter {
@@ -39,6 +42,7 @@ pub fn initialize(data_dir: &Path) -> Result<()> {
             directory,
             file: Some(file),
             bytes,
+            next_rotate_retry: None,
         })),
     };
     // Parser diagnostics may contain document text, worksheet names or URLs.
@@ -82,8 +86,15 @@ impl Write for RotatingWriter {
             .inner
             .lock()
             .map_err(|_| io::Error::other("log lock poisoned"))?;
-        if inner.bytes.saturating_add(buffer.len() as u64) > MAX_LOG_BYTES {
-            inner.rotate()?;
+        if inner.bytes.saturating_add(buffer.len() as u64) > MAX_LOG_BYTES
+            && inner
+                .next_rotate_retry
+                .is_none_or(|retry_at| Instant::now() >= retry_at)
+            && inner.rotate().is_err()
+        {
+            // Back off before retrying rotation so transient AV/indexer locks
+            // allow continuing to append to the reopened log file.
+            inner.next_rotate_retry = Some(Instant::now() + ROTATE_RETRY_BACKOFF);
         }
         let written = inner
             .file
@@ -132,6 +143,7 @@ impl RotatingFile {
             Ok(()) => {
                 self.file = Some(open_log(&log_path)?);
                 self.bytes = 0;
+                self.next_rotate_retry = None;
                 Ok(())
             }
             Err(error) => {
@@ -169,6 +181,7 @@ mod tests {
             directory: directory.clone(),
             file: Some(file),
             bytes: 7,
+            next_rotate_retry: None,
         };
         rotating.rotate().unwrap();
         assert_eq!(

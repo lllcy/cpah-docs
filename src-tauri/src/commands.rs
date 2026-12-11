@@ -1,7 +1,10 @@
 use crate::converter::is_supported;
 use crate::diagnostics;
 use crate::file_browser::{self, FileBrowserResult, FileFilter};
-use crate::fs_guard::{is_executable_or_script, paths_overlap, validate_service_base_url};
+use crate::fs_guard::{
+    is_macos_app_bundle, is_safe_openable_document, paths_overlap, validate_service_base_url,
+    verify_path_in_configured_root,
+};
 use crate::index_runtime::IndexRuntimeMessage;
 use crate::models::{
     AgentSettings, AppSettings, ClassificationModelType, Dashboard, HealthReport, JobStatus,
@@ -523,25 +526,22 @@ pub async fn open_managed_path(
     };
     let target = tokio::task::spawn_blocking(move || -> anyhow::Result<PathBuf> {
         let raw_path = Path::new(&path);
-        let target = dunce::canonicalize(raw_path)?;
-        let allowed = roots
+        let target = roots
             .iter()
-            .filter_map(|root| dunce::canonicalize(root).ok())
-            .any(|root| target.starts_with(root));
-        if !allowed {
-            anyhow::bail!("拒绝打开未配置目录中的路径：{}", target.display());
-        }
-        if target.is_file()
-            && (is_executable_or_script(&target) || is_executable_or_script(raw_path))
-        {
+            .find_map(|root| verify_path_in_configured_root(Path::new(root), raw_path).ok())
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "拒绝打开未配置目录或包含链接重定向的路径：{}",
+                    raw_path.display()
+                )
+            })?;
+        if target.is_file() && !is_safe_openable_document(&target) {
             anyhow::bail!(
-                "出于安全限制，不允许直接运行可执行文件或脚本：{}",
+                "出于安全限制，不允许直接打开此类型文件，请打开所在文件夹查看：{}",
                 target.display()
             );
         }
-        if target.is_dir()
-            && (is_executable_or_script(&target) || is_executable_or_script(raw_path))
-        {
+        if target.is_dir() && (is_macos_app_bundle(&target) || is_macos_app_bundle(raw_path)) {
             anyhow::bail!(
                 "出于安全限制，不允许直接启动应用程序包：{}",
                 target.display()
@@ -675,29 +675,45 @@ pub async fn save_agent_settings(
     if !(1..=4).contains(&concurrency) {
         return Err("Agent 并发数必须在 1–4 之间".to_string());
     }
-    if let Some(api_key) = api_key.as_deref().map(str::trim)
-        && !api_key.is_empty()
-    {
-        AppState::write_agent_api_key(api_key).map_err(display_error)?;
-    }
-    let configured = AppState::read_agent_api_key().is_ok_and(|key| !key.trim().is_empty());
-    let agent = AgentSettings {
-        model_type,
-        base_url,
-        model,
-        configured,
-        concurrency,
-    };
-    {
+    let new_key = api_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let agent = {
         let mut live = state.settings.write().await;
+        let previous_key = if new_key.is_some() {
+            AppState::read_agent_api_key().ok()
+        } else {
+            None
+        };
+        if let Some(key) = new_key {
+            AppState::write_agent_api_key(key).map_err(display_error)?;
+        }
+        let configured = AppState::read_agent_api_key().is_ok_and(|key| !key.trim().is_empty());
+        let agent = AgentSettings {
+            model_type,
+            base_url,
+            model,
+            configured,
+            concurrency,
+        };
         let mut updated = live.clone();
         updated.agent = agent.clone();
-        state
-            .storage
-            .save_settings(&updated)
-            .map_err(display_error)?;
+        if let Err(error) = state.storage.save_settings(&updated) {
+            if new_key.is_some() {
+                let rollback = match previous_key.as_deref() {
+                    Some(old) => AppState::write_agent_api_key(old),
+                    None => AppState::delete_agent_api_key(),
+                };
+                if let Err(rollback_error) = rollback {
+                    tracing::error!(error = %format!("{rollback_error:#}"), "failed to roll back agent API key after settings save error");
+                }
+            }
+            return Err(display_error(error));
+        }
         *live = updated;
-    }
+        agent
+    };
     state
         .send_tag_runtime(TagRuntimeMessage::Reload)
         .map_err(display_error)?;

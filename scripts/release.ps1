@@ -83,7 +83,22 @@ try {
 
     $artifactDirectory = Join-Path $projectRoot "release"
     New-Item -ItemType Directory -Path $artifactDirectory -Force | Out-Null
-    $arch = if ($env:PROCESSOR_ARCHITECTURE -eq "ARM64") { "arm64" } else { "x64" }
+    $peStream = [System.IO.File]::OpenRead($sourceExe)
+    try {
+        $reader = [System.IO.BinaryReader]::new($peStream)
+        $peStream.Position = 0x3C
+        $peOffset = $reader.ReadInt32()
+        $peStream.Position = $peOffset + 4
+        $machine = $reader.ReadUInt16()
+    }
+    finally {
+        $peStream.Dispose()
+    }
+    $arch = switch ($machine) {
+        0x8664 { "x64" }
+        0xAA64 { "arm64" }
+        default { throw ("Unsupported Windows PE machine architecture: 0x{0:X4}" -f $machine) }
+    }
     $artifactName = "CPAH-Docs-v$packageVersion-windows-$arch.exe"
     $artifactPath = Join-Path $artifactDirectory $artifactName
     Copy-Item -LiteralPath $sourceExe -Destination $artifactPath -Force

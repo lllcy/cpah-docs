@@ -178,10 +178,23 @@ impl Storage {
 }
 
 fn case_only(from: &Path, to: &Path) -> bool {
-    cfg!(windows)
-        && from
-            .to_string_lossy()
-            .eq_ignore_ascii_case(&to.to_string_lossy())
+    if !from
+        .to_string_lossy()
+        .eq_ignore_ascii_case(&to.to_string_lossy())
+    {
+        return false;
+    }
+    if cfg!(windows) {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let (Ok(a), Ok(b)) = (fs::symlink_metadata(from), fs::symlink_metadata(to)) {
+            return a.dev() == b.dev() && a.ino() == b.ino();
+        }
+    }
+    false
 }
 
 fn move_output_directory(root: &Path, from: &Path, to: &Path) -> Result<bool> {

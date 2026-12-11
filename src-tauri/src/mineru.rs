@@ -1,7 +1,7 @@
 use crate::converter::asset_reference_variants;
 #[cfg(test)]
 use crate::converter::{ConversionArtifact, ConversionAsset};
-use crate::fs_guard::{validate_service_base_url, validate_transfer_url};
+use crate::fs_guard::{is_loopback_service_url, validate_service_base_url, validate_transfer_url};
 use crate::state::ProfileRuntimeControl;
 use anyhow::{Context, Result, bail};
 use reqwest::Client;
@@ -93,6 +93,17 @@ pub struct ExtractProgress {
     pub start_time: Option<String>,
 }
 
+fn ensure_success_status(response: reqwest::Response, label: &str) -> Result<reqwest::Response> {
+    let status = response.status();
+    if status.is_redirection() {
+        bail!("{label} 返回了未允许的重定向状态（HTTP {status}）");
+    }
+    if !status.is_success() {
+        return Err(response.error_for_status().unwrap_err().into());
+    }
+    Ok(response)
+}
+
 impl MinerUClient {
     pub fn new() -> Result<Self> {
         Ok(Self {
@@ -134,23 +145,28 @@ impl MinerUClient {
             language: "ch".to_string(),
             model_version: "pipeline".to_string(),
         };
-        let response = self
-            .http
-            .post(format!("{base_url}/file-urls/batch"))
-            .bearer_auth(token)
-            .json(&request)
-            .send()
-            .await?
-            .error_for_status()?
-            .json::<ApiResponse<UploadData>>()
-            .await?;
+        let response = ensure_success_status(
+            self.http
+                .post(format!("{base_url}/file-urls/batch"))
+                .bearer_auth(token)
+                .json(&request)
+                .send()
+                .await?,
+            "MinerU 申请上传地址",
+        )?
+        .json::<ApiResponse<UploadData>>()
+        .await?;
         let data = require_api_data(response, "申请上传地址")?;
         let upload_url = data
             .file_urls
             .into_iter()
             .next()
             .context("MinerU 未返回上传地址")?;
-        validate_transfer_url(&upload_url, "MinerU 上传地址")?;
+        validate_transfer_url(
+            &upload_url,
+            "MinerU 上传地址",
+            is_loopback_service_url(&base_url),
+        )?;
         Ok(MinerUSubmission {
             batch_id: data.batch_id,
             data_id,
@@ -158,8 +174,12 @@ impl MinerUClient {
         })
     }
 
-    pub async fn upload(&self, source_path: &Path, upload_url: &str) -> Result<()> {
-        validate_transfer_url(upload_url, "MinerU 上传地址")?;
+    pub async fn upload(&self, source_path: &Path, upload_url: &str, base_url: &str) -> Result<()> {
+        validate_transfer_url(
+            upload_url,
+            "MinerU 上传地址",
+            is_loopback_service_url(base_url),
+        )?;
         let size = tokio::fs::metadata(source_path).await?.len();
         if size > MAX_UPLOAD_BYTES {
             bail!("待上传文件超过 512 MiB 安全上限：{}", source_path.display());
@@ -167,13 +187,14 @@ impl MinerUClient {
         let file = tokio::fs::File::open(source_path)
             .await
             .with_context(|| format!("无法打开待上传文件：{}", source_path.display()))?;
-        self.http
+        let response = self
+            .http
             .put(upload_url)
             .header(reqwest::header::CONTENT_LENGTH, size)
             .body(reqwest::Body::wrap_stream(ReaderStream::new(file)))
             .send()
-            .await?
-            .error_for_status()?;
+            .await?;
+        ensure_success_status(response, "MinerU 上传文件")?;
         Ok(())
     }
 
@@ -204,11 +225,8 @@ impl MinerUClient {
                         tokio::time::sleep(Duration::from_secs(5)).await;
                         continue;
                     }
-                    match resp
-                        .error_for_status()?
-                        .json::<ApiResponse<ExtractData>>()
-                        .await
-                    {
+                    let resp = ensure_success_status(resp, "MinerU 查询解析结果")?;
+                    match resp.json::<ApiResponse<ExtractData>>().await {
                         Ok(parsed) => {
                             consecutive_transient_errors = 0;
                             parsed
@@ -288,8 +306,10 @@ impl MinerUClient {
         &self,
         result: &ExtractResult,
         stage_dir: &Path,
+        base_url: &str,
         control: &ProfileRuntimeControl,
     ) -> Result<()> {
+        let allow_loopback = is_loopback_service_url(base_url);
         let directory = stage_dir.to_path_buf();
         control
             .run_write(move || {
@@ -306,8 +326,15 @@ impl MinerUClient {
             .await?;
         if let Some(zip_url) = result.full_zip_url.as_deref().filter(|url| !url.is_empty()) {
             let zip_path = stage_dir.join("result.zip");
-            self.download_limited_to_path(zip_url, MAX_DOWNLOAD_BYTES, "ZIP", &zip_path, control)
-                .await?;
+            self.download_limited_to_path(
+                zip_url,
+                MAX_DOWNLOAD_BYTES,
+                "ZIP",
+                &zip_path,
+                allow_loopback,
+                control,
+            )
+            .await?;
             let zip_path_for_extract = zip_path.clone();
             let stage_for_extract = stage_dir.to_path_buf();
             control
@@ -329,6 +356,7 @@ impl MinerUClient {
                 MAX_MARKDOWN_BYTES,
                 "Markdown",
                 &stage_dir.join("full.md"),
+                allow_loopback,
                 control,
             )
             .await?;
@@ -343,11 +371,15 @@ impl MinerUClient {
         limit: u64,
         label: &str,
         destination: &Path,
+        allow_loopback: bool,
         control: &ProfileRuntimeControl,
     ) -> Result<()> {
         const WRITE_BUFFER_BYTES: usize = 2 * 1024 * 1024;
-        validate_transfer_url(url, &format!("MinerU {label} 下载地址"))?;
-        let mut response = self.http.get(url).send().await?.error_for_status()?;
+        validate_transfer_url(url, &format!("MinerU {label} 下载地址"), allow_loopback)?;
+        let mut response = ensure_success_status(
+            self.http.get(url).send().await?,
+            &format!("MinerU 下载 {label}"),
+        )?;
         if response
             .content_length()
             .is_some_and(|length| length > limit)
@@ -405,7 +437,10 @@ impl MinerUClient {
 
     #[cfg(test)]
     async fn download_limited(&self, url: &str, limit: u64, label: &str) -> Result<Vec<u8>> {
-        let mut response = self.http.get(url).send().await?.error_for_status()?;
+        let mut response = ensure_success_status(
+            self.http.get(url).send().await?,
+            &format!("MinerU 下载 {label}"),
+        )?;
         if response
             .content_length()
             .is_some_and(|length| length > limit)
@@ -808,7 +843,7 @@ mod tests {
             .await
             .unwrap();
         client
-            .upload(&source, &submission.upload_url)
+            .upload(&source, &submission.upload_url, &base_url)
             .await
             .unwrap();
         let result = client
@@ -986,7 +1021,10 @@ mod tests {
             .await
             .unwrap();
         eprintln!("mineru e2e upload: label={label}");
-        client.upload(source, &submission.upload_url).await.unwrap();
+        client
+            .upload(source, &submission.upload_url, base_url)
+            .await
+            .unwrap();
         eprintln!("mineru e2e upload complete: label={label}");
         if delete_after_upload {
             fs::remove_file(source).unwrap();
@@ -1022,7 +1060,7 @@ mod tests {
             .await
             .unwrap();
         client
-            .download_to_stage(&result, stage_dir, &ProfileRuntimeControl::new())
+            .download_to_stage(&result, stage_dir, base_url, &ProfileRuntimeControl::new())
             .await
             .unwrap();
         let markdown = fs::read_to_string(stage_dir.join("full.md")).unwrap();

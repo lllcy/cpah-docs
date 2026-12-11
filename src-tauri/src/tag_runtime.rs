@@ -274,6 +274,7 @@ async fn reload_watches(
             }
         }
     });
+    let mut watch_errors = Vec::new();
     for (root, profile) in desired {
         if watched_roots.contains(&root) {
             continue;
@@ -282,8 +283,14 @@ async fn reload_watches(
             Ok(()) => watched_roots.push(root),
             Err(error) => {
                 tracing::warn!(profile_id = %profile.id, output_root = %root.display(), error = %error, "tag watch registration failed; continuing other profiles");
+                watch_errors.push(format!("分类目录监听失败（{}）：{error}", profile.name));
             }
         }
+    }
+    if watch_errors.is_empty() {
+        state.clear_tag_runtime_error();
+    } else {
+        state.set_tag_runtime_error(watch_errors.join("；"));
     }
     Ok(())
 }
@@ -301,16 +308,29 @@ async fn queue_unknown_markdown(state: &AppState, active: &SharedActive) -> Resu
         .filter(|profile| classification_enabled(profile))
         .cloned()
         .collect::<Vec<_>>();
-    let files = tokio::task::spawn_blocking(move || -> Result<Vec<PathBuf>> {
-        let mut files = Vec::new();
-        for profile in profiles {
-            files.extend(discover_markdown_files(&profile)?);
+    for profile in profiles {
+        let profile_name = profile.name.clone();
+        let profile_for_scan = profile.clone();
+        let files = match tokio::task::spawn_blocking(move || {
+            discover_markdown_files(&profile_for_scan)
+        })
+        .await
+        {
+            Ok(Ok(files)) => files,
+            Ok(Err(error)) => {
+                tracing::warn!(profile = %profile_name, error = %format!("{error:#}"), "tag output scan failed; continuing other profiles");
+                continue;
+            }
+            Err(error) => {
+                tracing::warn!(profile = %profile_name, error = %error, "tag output scan task failed; continuing other profiles");
+                continue;
+            }
+        };
+        for path in files {
+            if let Err(error) = enqueue_path(state, active, path, false).await {
+                tracing::warn!(profile = %profile_name, error = %format!("{error:#}"), "failed to enqueue discovered markdown");
+            }
         }
-        Ok(files)
-    })
-    .await??;
-    for path in files {
-        enqueue_path(state, active, path, false).await?;
     }
     Ok(())
 }
@@ -328,29 +348,45 @@ async fn queue_actionable_markdown(state: &AppState, active: &SharedActive) -> R
         .filter(|profile| classification_enabled(profile))
         .cloned()
         .collect::<Vec<_>>();
-    let files = tokio::task::spawn_blocking(move || -> Result<Vec<PathBuf>> {
-        let mut files = Vec::new();
-        for profile in profiles {
-            files.extend(discover_markdown_files(&profile)?);
-        }
-        Ok(files)
-    })
-    .await??;
-
-    for path in files {
-        let settings = state.settings.read().await.clone();
-        let Some(profile) = matching_output_profile(&settings.profiles, &path) else {
-            continue;
+    for profile in profiles {
+        let profile_name = profile.name.clone();
+        let profile_for_scan = profile.clone();
+        let files = match tokio::task::spawn_blocking(move || {
+            discover_markdown_files(&profile_for_scan)
+        })
+        .await
+        {
+            Ok(Ok(files)) => files,
+            Ok(Err(error)) => {
+                tracing::warn!(profile = %profile_name, error = %format!("{error:#}"), "tag actionable scan failed; continuing other profiles");
+                continue;
+            }
+            Err(error) => {
+                tracing::warn!(profile = %profile_name, error = %error, "tag actionable scan task failed; continuing other profiles");
+                continue;
+            }
         };
         let current_schema = schema_hash(&profile.tagging)?;
-        match state.storage.find_tag_job_by_path(&path)? {
-            None => enqueue_path(state, active, path, false).await?,
-            Some(job)
-                if should_requeue_when_started(&job.status, &job.schema_hash, &current_schema) =>
-            {
-                enqueue_path(state, active, path, true).await?
+        for path in files {
+            match state.storage.find_tag_job_by_path(&path)? {
+                None => {
+                    if let Err(error) = enqueue_path(state, active, path, false).await {
+                        tracing::warn!(profile = %profile_name, error = %format!("{error:#}"), "failed to enqueue new markdown");
+                    }
+                }
+                Some(job)
+                    if should_requeue_when_started(
+                        &job.status,
+                        &job.schema_hash,
+                        &current_schema,
+                    ) =>
+                {
+                    if let Err(error) = enqueue_path(state, active, path, true).await {
+                        tracing::warn!(profile = %profile_name, error = %format!("{error:#}"), "failed to requeue actionable markdown");
+                    }
+                }
+                Some(_) => {}
             }
-            Some(_) => {}
         }
     }
     Ok(())

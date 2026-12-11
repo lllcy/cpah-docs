@@ -50,6 +50,13 @@ fn hash_reader(mut reader: impl Read) -> Result<Vec<u8>> {
 }
 
 fn verify_cache(directory: &Path, verify_hashes: bool) -> bool {
+    if crate::fs_guard::is_path_link_or_reparse(directory)
+        || directory
+            .parent()
+            .is_some_and(crate::fs_guard::is_path_link_or_reparse)
+    {
+        return false;
+    }
     let Ok(mut archive) = zip::ZipArchive::new(Cursor::new(ARCHIVE)) else {
         return false;
     };
@@ -168,7 +175,7 @@ fn executable() -> Result<PathBuf> {
         .map_err(|_| anyhow::anyhow!("QPDF 运行缓存锁异常"))?;
     if let Some(path) = cached.as_ref()
         && let Some(destination) = path.parent().and_then(Path::parent)
-        && verify_cache(destination, false)
+        && verify_cache(destination, true)
     {
         return Ok(path.clone());
     }
@@ -355,6 +362,15 @@ mod tests {
         assert_eq!(repaired, executable);
         assert!(!planted.exists());
         assert!(cache_matches(destination));
+
+        // Equal-length content tampering must also invalidate full hash verification and repair.
+        let mut bytes = fs::read(&executable).unwrap();
+        bytes[0] ^= 0xFF;
+        fs::write(&executable, &bytes).unwrap();
+        assert!(!verify_cache(destination, true));
+        let repaired_again = install_runtime(temporary.path()).unwrap();
+        assert_eq!(repaired_again, executable);
+        assert!(verify_cache(destination, true));
     }
 
     #[test]

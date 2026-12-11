@@ -1,5 +1,7 @@
 use crate::atomic_file::write_atomic;
-use crate::fs_guard::{is_path_link_or_reparse, is_walkdir_link_or_reparse};
+use crate::fs_guard::{
+    is_path_link_or_reparse, is_walkdir_link_or_reparse, verify_configured_directory_root,
+};
 use crate::locale::Language;
 use crate::models::WatchProfile;
 use anyhow::{Context, Result};
@@ -27,7 +29,7 @@ struct IndexedDocument {
 }
 
 pub fn rebuild_profile_index(profile: &WatchProfile, language: Language) -> Result<()> {
-    let root = dunce::canonicalize(&profile.output_dir)
+    let root = verify_configured_directory_root(Path::new(&profile.output_dir))
         .with_context(|| format!("无法读取索引输出目录：{}", profile.output_dir))?;
     let documents = discover_documents(&root, language)?;
     let directories = indexed_directories(&documents);

@@ -1,4 +1,4 @@
-import type { AppSettings, WatchProfile } from "./types";
+import type { AppSettings, TaggingConfig, WatchProfile } from "./types";
 
 export function profileSignature(profile: WatchProfile) {
   return JSON.stringify([
@@ -23,6 +23,38 @@ export function settingsSaveSignature(settings: AppSettings) {
   ]);
 }
 
+export function taggingSignature(tagging: TaggingConfig) {
+  return JSON.stringify(tagging);
+}
+
+export function reconcileRefreshedSettings(
+  current: AppSettings,
+  previousPersisted: AppSettings,
+  remote: AppSettings,
+  options: { initialLoad: boolean; forceReload: boolean },
+): { settings: AppSettings; persistedSettings: AppSettings } {
+  if (options.initialLoad || options.forceReload) {
+    return { settings: remote, persistedSettings: remote };
+  }
+  const localDirty = settingsSaveSignature(current) !== settingsSaveSignature(previousPersisted);
+  if (!localDirty) {
+    return { settings: remote, persistedSettings: remote };
+  }
+  // Keep previousPersisted profiles/extensions as the optimistic-concurrency baseline
+  // while local edits exist, so autosave cannot silently overwrite concurrent remote changes.
+  const runtimeFlags = {
+    monitoringPaused: remote.monitoringPaused,
+    paused: remote.paused,
+    classificationPaused: remote.classificationPaused,
+    mineruConfigured: remote.mineruConfigured,
+    agent: remote.agent,
+  };
+  return {
+    settings: { ...current, ...runtimeFlags },
+    persistedSettings: { ...previousPersisted, ...runtimeFlags },
+  };
+}
+
 export function mergeSavedSettings(
   current: AppSettings,
   saved: AppSettings,
@@ -43,13 +75,18 @@ export function mergeAppliedTagging(
   current: AppSettings,
   saved: AppSettings,
   profileId: string,
+  submittedTaggingSignature?: string,
 ): AppSettings {
   const updatedProfile = saved.profiles.find((profile) => profile.id === profileId);
   if (!updatedProfile) return current;
   return {
     ...current,
-    profiles: current.profiles.map((profile) =>
-      profile.id === profileId ? { ...profile, tagging: updatedProfile.tagging } : profile,
-    ),
+    profiles: current.profiles.map((profile) => {
+      if (profile.id !== profileId) return profile;
+      if (submittedTaggingSignature !== undefined && taggingSignature(profile.tagging) !== submittedTaggingSignature) {
+        return profile;
+      }
+      return { ...profile, tagging: updatedProfile.tagging };
+    }),
   };
 }

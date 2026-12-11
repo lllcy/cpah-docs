@@ -235,8 +235,15 @@ export function TaskWorkspace({
     return haystack.includes(normalizedQuery);
   }), [filter, normalizedQuery, tasks, getLocale()]);
 
-  const virtualStart = Math.max(0, Math.floor(scrollTop / TASK_ROW_HEIGHT) - 8);
-  const virtualEnd = Math.min(visibleTasks.length, Math.ceil((scrollTop + viewportHeight) / TASK_ROW_HEIGHT) + 8);
+  useEffect(() => {
+    if (listViewportRef.current) listViewportRef.current.scrollTop = 0;
+    setScrollTop(0);
+  }, [filter, normalizedQuery]);
+
+  const maxScrollTop = Math.max(0, visibleTasks.length * TASK_ROW_HEIGHT - viewportHeight);
+  const clampedScrollTop = Math.min(scrollTop, maxScrollTop);
+  const virtualStart = Math.max(0, Math.floor(clampedScrollTop / TASK_ROW_HEIGHT) - 8);
+  const virtualEnd = Math.min(visibleTasks.length, Math.ceil((clampedScrollTop + viewportHeight) / TASK_ROW_HEIGHT) + 8);
   const renderedTasks = visibleTasks.slice(virtualStart, Math.max(virtualStart, virtualEnd));
 
   const selectedTask = tasks.find((task) => task.id === selectedTaskId) ?? null;

@@ -659,5 +659,6 @@
   "判断说明": "Criteria",
   "转换后台未能响应": "Conversion runtime did not respond",
   "分类后台未能响应": "Classification runtime did not respond",
-  "HTTP 仅允许用于 localhost 或回环 IP；远程服务必须使用 HTTPS": "HTTP is only allowed for localhost or loopback IPs; remote services must use HTTPS"
+  "HTTP 仅允许用于 localhost 或回环 IP；远程服务必须使用 HTTPS": "HTTP is only allowed for localhost or loopback IPs; remote services must use HTTPS",
+  "正在保存目录设置，请稍后再试": "Folder settings are currently saving. Please try again shortly"
 }

@@ -966,7 +966,17 @@ async fn process_path(
         crate::local_conversion::validate_source_size(path, metadata.len())?;
     }
     let source = path.to_path_buf();
-    let hash = tokio::task::spawn_blocking(move || sha256_file(&source)).await??;
+    // Bound concurrent full-file hashing for PDFs and MinerU images that deferred
+    // the local permit so bulk uploads do not flood disk I/O and Tokio's blocking pool.
+    let hash = {
+        let _hash_permit = if is_pdf(path) || default_engine(path) == Some(ConversionEngine::Mineru)
+        {
+            Some(semaphore.clone().acquire_owned().await?)
+        } else {
+            None
+        };
+        tokio::task::spawn_blocking(move || sha256_file(&source)).await??
+    };
     let modified_ms = metadata
         .modified()
         .ok()
@@ -981,11 +991,15 @@ async fn process_path(
         engine = ConversionEngine::Mineru;
     }
     let output = output_path(profile, path)?;
-    let previous_output = state
+    let existing_output = state
         .storage
         .find_by_source(&path.to_string_lossy())?
         .and_then(|task| task.output_path)
-        .map(PathBuf::from)
+        .map(PathBuf::from);
+    if existing_output.as_deref() != Some(output.as_path()) {
+        ensure_new_output_available(&output)?;
+    }
+    let previous_output = existing_output
         .filter(|previous| previous != &output && previous.starts_with(&profile.output_dir));
     let Some(mut task) = state.storage.prepare_task(
         profile,
@@ -1265,7 +1279,9 @@ async fn run_mineru(
         &submission.data_id,
         JobStatus::Uploading,
     )?;
-    mineru.upload(source, &submission.upload_url).await?;
+    mineru
+        .upload(source, &submission.upload_url, &base_url)
+        .await?;
     state
         .storage
         .set_status(&task.id, JobStatus::Processing, None)?;
@@ -1294,7 +1310,7 @@ async fn run_mineru(
         .set_status(&task.id, JobStatus::Downloading, None)?;
     let stage_dir = parent_work_dir(state, &task.id).join("single");
     mineru
-        .download_to_stage(&result, &stage_dir, control)
+        .download_to_stage(&result, &stage_dir, &base_url, control)
         .await?;
     verify_mineru_source_hash(state, task).await?;
     let profile = profile.clone();
@@ -1535,7 +1551,10 @@ async fn process_mineru_part(
             &submission.batch_id,
             &submission.data_id,
         )?;
-        if let Err(error) = mineru.upload(&upload_path, &submission.upload_url).await {
+        if let Err(error) = mineru
+            .upload(&upload_path, &submission.upload_url, &base_url)
+            .await
+        {
             state.storage.clear_mineru_part_submission(&part.id)?;
             return Err(error);
         }
@@ -1562,7 +1581,7 @@ async fn process_mineru_part(
         .set_mineru_part_status(&part.id, JobStatus::Downloading, None)?;
     let stage_dir = part_stage_dir(state, part);
     mineru
-        .download_to_stage(&result, &stage_dir, control)
+        .download_to_stage(&result, &stage_dir, &base_url, control)
         .await?;
     let current_parent = state.storage.get_task(&part.parent_task_id)?;
     let current_part = state.storage.get_mineru_part(&part.id)?;
@@ -1718,6 +1737,9 @@ async fn resume_interrupted(
     profile_id: Option<&str>,
 ) -> Result<()> {
     state.storage.reset_interrupted_parent_merges(profile_id)?;
+    state
+        .storage
+        .prepare_interrupted_mineru_parts_for_resume(profile_id)?;
     let profile_tasks = profile_id
         .map(|id| {
             state.storage.list_profile_tasks(id).map(|tasks| {
@@ -1731,6 +1753,7 @@ async fn resume_interrupted(
     let parts = state.storage.list_mineru_parts_with_statuses(&[
         JobStatus::Queued,
         JobStatus::Uploading,
+        JobStatus::WaitingMineru,
         JobStatus::Processing,
         JobStatus::Downloading,
         JobStatus::Completed,
@@ -1744,7 +1767,9 @@ async fn resume_interrupted(
         parents_to_finalize.insert(part.parent_task_id.clone());
         match part.status {
             JobStatus::Completed if part.artifact_ready => {}
-            JobStatus::Processing | JobStatus::Downloading if part.mineru_batch_id.is_some() => {
+            JobStatus::WaitingMineru | JobStatus::Processing | JobStatus::Downloading
+                if part.mineru_batch_id.is_some() =>
+            {
                 schedule_resumed_mineru_part(state, mineru, semaphore, part).await?;
             }
             JobStatus::Uploading => {
@@ -1886,7 +1911,9 @@ async fn resume_mineru(
                 .storage
                 .set_status(&task.id, JobStatus::Downloading, None)?;
             let stage_dir = parent_work_dir(&state, &task.id).join("single");
-            mineru.download_to_stage(&result, &stage_dir, &control).await?;
+            mineru
+                .download_to_stage(&result, &stage_dir, &base_url, &control)
+                .await?;
             verify_mineru_source_hash(&state, &task).await?;
             let profile_for_write = profile.clone();
             let task_for_write = task.clone();
@@ -2248,24 +2275,28 @@ async fn reconcile_missing_sources(state: &AppState, active: &SharedActivePaths)
                 }
             }
             if active.lock().await.running.contains(source)
+                || task.status == JobStatus::Converting
                 || state.storage.has_active_mineru_parts(&task.id)?
             {
                 continue;
             }
+            let mut deleted_output = None;
             if let Some(output) = task.output_path.as_deref().map(Path::new) {
                 match profile.delete_policy {
                     DeletePolicy::Keep => {}
                     DeletePolicy::Trash => {
                         remove_generated_output(&profile, output, true)?;
-                        let _ = state.storage.delete_tag_job_by_path(output);
+                        deleted_output = Some(output);
                     }
                     DeletePolicy::Delete => {
                         remove_generated_output(&profile, output, false)?;
-                        let _ = state.storage.delete_tag_job_by_path(output);
+                        deleted_output = Some(output);
                     }
                 }
             }
-            state.storage.delete_task(&task.id)?;
+            state
+                .storage
+                .delete_task_with_tag_job(&task.id, deleted_output)?;
             let work_dir = parent_work_dir(state, &task.id);
             if let Err(error) = tokio::task::spawn_blocking(move || {
                 if work_dir.exists()

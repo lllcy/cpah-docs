@@ -83,10 +83,15 @@ pub fn run() {
                 .on_menu_event(|app, event| match event.id().as_ref() {
                     "show" => show_main_window(app),
                     "quit" => {
-                        if let Some(state) = app.try_state::<AppState>() {
-                            state.cancel_all_profiles();
-                        }
-                        app.exit(0);
+                        let app_handle = app.clone();
+                        tauri::async_runtime::spawn(async move {
+                            if let Some(state) = app_handle.try_state::<AppState>() {
+                                state
+                                    .shutdown_and_wait(std::time::Duration::from_secs(5))
+                                    .await;
+                            }
+                            app_handle.exit(0);
+                        });
                     }
                     _ => {}
                 })

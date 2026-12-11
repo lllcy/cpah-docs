@@ -193,7 +193,9 @@ export {
   mergeSavedSettings,
   profileSignature,
   profilesSignature,
+  reconcileRefreshedSettings,
   settingsSaveSignature,
+  taggingSignature,
 } from "./settings-sync";
 
 export function profilesReadyToSave(profiles: WatchProfile[]) {

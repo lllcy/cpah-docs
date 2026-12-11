@@ -43,24 +43,15 @@ if command -v mapfile >/dev/null 2>&1; then
   mapfile_supported=true
 fi
 if [[ "$mapfile_supported" == true ]]; then
-  mapfile -t dmg_files < <(find "$dmg_directory" -maxdepth 1 -type f -name "*_${package_version}_*.dmg" -print)
+  mapfile -t dmg_files < <(find "$dmg_directory" -maxdepth 1 -type f -name "*_${package_version}_universal.dmg" -print)
 else
   dmg_files=()
   while IFS= read -r dmg_file; do
     dmg_files+=("$dmg_file")
-  done < <(find "$dmg_directory" -maxdepth 1 -type f -name "*_${package_version}_*.dmg" -print)
-fi
-if [[ "${#dmg_files[@]}" -eq 0 ]]; then
-  if [[ "$mapfile_supported" == true ]]; then
-    mapfile -t dmg_files < <(find "$dmg_directory" -maxdepth 1 -type f -name '*.dmg' -print)
-  else
-    while IFS= read -r dmg_file; do
-      dmg_files+=("$dmg_file")
-    done < <(find "$dmg_directory" -maxdepth 1 -type f -name '*.dmg' -print)
-  fi
+  done < <(find "$dmg_directory" -maxdepth 1 -type f -name "*_${package_version}_universal.dmg" -print)
 fi
 if [[ "${#dmg_files[@]}" -ne 1 ]]; then
-  echo "Expected exactly one release DMG for v${package_version} in $dmg_directory, found ${#dmg_files[@]}" >&2
+  echo "Expected exactly one release DMG matching *_${package_version}_universal.dmg in $dmg_directory, found ${#dmg_files[@]}" >&2
   exit 1
 fi
 
