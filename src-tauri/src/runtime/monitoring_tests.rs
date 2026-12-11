@@ -666,7 +666,7 @@ fn seed_generated_output(
     } else {
         "# Copied result"
     };
-    write_artifact(
+    let written = write_artifact(
         profile,
         &task,
         crate::converter::ConversionArtifact {
@@ -676,6 +676,10 @@ fn seed_generated_output(
         },
     )
     .unwrap();
+    state
+        .storage
+        .set_output_hash(&task.id, &sha256_file(&written).unwrap())
+        .unwrap();
     state
         .storage
         .set_status(&task.id, JobStatus::Completed, None)
@@ -899,39 +903,175 @@ async fn switching_output_directory_reuses_verified_copies_and_only_reconverts_f
 }
 
 #[tokio::test]
-async fn output_directory_change_can_verify_frontmatter_without_the_original_markdown() {
+async fn output_directory_change_verifies_db_hash_legacy_frontmatter_and_safe_fallback() {
     let (root, state, a, b) = fixture().await;
-    let task = seed_generated_output(&state, &a, "report.txt", false);
-    rusqlite::Connection::open(root.path().join("data/converter.db"))
-        .unwrap()
-        .execute(
-            "UPDATE tasks SET source_hash=NULL, source_size=NULL, source_modified_ms=NULL WHERE id=?1",
-            [&task.id],
+    let db_verified = seed_generated_output(&state, &a, "db-verified.txt", false);
+    let tagged_verified = seed_generated_output(&state, &a, "tagged-verified.txt", false);
+    let tampered_new = seed_generated_output(&state, &a, "tampered-new.txt", false);
+    let null_hash_new = seed_generated_output(&state, &a, "null-hash.txt", false);
+    let legacy_verified = seed_generated_output(&state, &a, "legacy-verified.txt", false);
+    let fallback_reconvert = seed_generated_output(&state, &a, "fallback-reconvert.txt", false);
+
+    // Classified new minimal `.md`: `cpah_categories` changes the file hash from `tasks.output_hash`
+    // to `tag_jobs.content_hash`, so relocation must still reuse it via `tagged_hash`.
+    let tagged_output = PathBuf::from(tagged_verified.output_path.as_ref().unwrap());
+    let tagged_bytes = crate::tagging::merge_cpah_categories(
+        &std::fs::read(&tagged_output).unwrap(),
+        &["Invoices".to_string()],
+    )
+    .unwrap();
+    std::fs::write(&tagged_output, &tagged_bytes).unwrap();
+    let tag_job = state
+        .storage
+        .put_tag_job(
+            &a.id,
+            &tagged_output,
+            Path::new("tagged-verified.md"),
+            "schema",
+            crate::models::TagJobStatus::Queued,
+            false,
         )
         .unwrap();
+    state
+        .storage
+        .complete_tag_job(
+            &tag_job.id,
+            &sha256_file(&tagged_output).unwrap(),
+            "[\"Invoices\"]",
+            10,
+            20,
+            1,
+            30,
+            40,
+        )
+        .unwrap();
+
+    // Negative case 1: old dir unavailable + DB has matching source_hash + stale/tampered new `.md`
+    // carrying the same `source:` must NOT be reused silently.
+    let tampered_output = PathBuf::from(tampered_new.output_path.as_ref().unwrap());
+    std::fs::write(
+        &tampered_output,
+        format!(
+            "---\nsource: \"{}\"\n---\n\n# Stale or tampered body\n",
+            tampered_new.relative_path
+        ),
+    )
+    .unwrap();
+
+    // Negative case 2: non-string `source_sha256: null` must never fall back to the absent-key path,
+    // even if `tasks.output_hash` matches the file on disk.
+    let null_hash_output = PathBuf::from(null_hash_new.output_path.as_ref().unwrap());
+    std::fs::write(
+        &null_hash_output,
+        format!(
+            "---\nsource: \"{}\"\nsource_sha256: null\n---\n\n# Null hash frontmatter\n",
+            null_hash_new.relative_path
+        ),
+    )
+    .unwrap();
+    state
+        .storage
+        .set_output_hash(&null_hash_new.id, &sha256_file(&null_hash_output).unwrap())
+        .unwrap();
+
+    // Legacy markdown retains `source_sha256` even when DB lacks `source_hash`.
+    let legacy_output = PathBuf::from(legacy_verified.output_path.as_ref().unwrap());
+    let legacy_hash = legacy_verified.source_hash.as_ref().unwrap();
+    std::fs::write(
+        &legacy_output,
+        format!(
+            "---\nsource: \"{}\"\nsource_sha256: \"{legacy_hash}\"\nconverter: anytomd\nwarnings: []\n---\n\n# Legacy result\n",
+            legacy_verified.relative_path
+        ),
+    )
+    .unwrap();
+
+    // Clear DB source_hash for legacy frontmatter and safe fallback cases.
+    let connection = rusqlite::Connection::open(root.path().join("data/converter.db")).unwrap();
+    for id in [&legacy_verified.id, &fallback_reconvert.id] {
+        connection
+            .execute(
+                "UPDATE tasks SET source_hash=NULL, source_size=NULL, source_modified_ms=NULL WHERE id=?1",
+                [id],
+            )
+            .unwrap();
+    }
+    drop(connection);
+
     let new_root = root.path().join("relocated-output");
     std::fs::rename(&a.output_dir, &new_root).unwrap();
+    let canonical_new_root = dunce::canonicalize(&new_root).unwrap();
+
     let mut settings = state.settings.read().await.clone();
     settings.profiles[0].output_dir = new_root.to_string_lossy().into_owned();
     settings.enabled_extensions = vec!["txt".into()];
     crate::commands::save_settings_core(&state, settings, &[a.id, b.id])
         .await
         .unwrap();
-    let migrated = state.storage.get_task(&task.id).unwrap().unwrap();
-    assert_eq!(migrated.status, JobStatus::Completed);
-    assert_eq!(migrated.source_hash, task.source_hash);
-    assert_eq!(migrated.source_size, task.source_size);
-    assert_eq!(migrated.source_modified_ms, task.source_modified_ms);
+
+    // Positive 1: DB has matching source_hash + matching output_hash + new minimal `.md` => reused.
+    let migrated_db = state.storage.get_task(&db_verified.id).unwrap().unwrap();
+    assert_eq!(migrated_db.status, JobStatus::Completed);
+    assert_eq!(migrated_db.source_hash, db_verified.source_hash);
+    assert_eq!(migrated_db.output_hash, db_verified.output_hash);
     assert_eq!(
-        migrated.output_path.as_deref().map(Path::new),
-        Some(
-            dunce::canonicalize(new_root)
-                .unwrap()
-                .join("report.md")
-                .as_path()
-        )
+        migrated_db.output_path.as_deref().map(Path::new),
+        Some(canonical_new_root.join("db-verified.md").as_path())
     );
-    assert_eq!(migrated.updated_at, task.updated_at);
+    assert_eq!(migrated_db.updated_at, db_verified.updated_at);
+
+    // Positive 2: DB has matching source_hash + classified `.md` matching `tagged_hash` => reused.
+    let migrated_tagged = state
+        .storage
+        .get_task(&tagged_verified.id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(migrated_tagged.status, JobStatus::Completed);
+    assert_eq!(
+        migrated_tagged.output_path.as_deref().map(Path::new),
+        Some(canonical_new_root.join("tagged-verified.md").as_path())
+    );
+
+    // Negative 1: Stale/tampered new `.md` with matching `source:` => safely requeued.
+    let migrated_tampered = state.storage.get_task(&tampered_new.id).unwrap().unwrap();
+    assert_eq!(migrated_tampered.status, JobStatus::Queued);
+    assert!(migrated_tampered.output_hash.is_none());
+
+    // Negative 2: Non-string `source_sha256: null` => safely requeued without bypass.
+    let migrated_null_hash = state.storage.get_task(&null_hash_new.id).unwrap().unwrap();
+    assert_eq!(migrated_null_hash.status, JobStatus::Queued);
+    assert!(migrated_null_hash.output_hash.is_none());
+
+    // Positive 3: DB lacks source_hash + legacy `.md` has matching `source_sha256` => reused.
+    let migrated_legacy = state
+        .storage
+        .get_task(&legacy_verified.id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(migrated_legacy.status, JobStatus::Completed);
+    assert_eq!(migrated_legacy.source_hash, legacy_verified.source_hash);
+    assert_eq!(migrated_legacy.source_size, legacy_verified.source_size);
+    assert_eq!(
+        migrated_legacy.source_modified_ms,
+        legacy_verified.source_modified_ms
+    );
+    assert_eq!(
+        migrated_legacy.output_path.as_deref().map(Path::new),
+        Some(canonical_new_root.join("legacy-verified.md").as_path())
+    );
+    assert_eq!(migrated_legacy.updated_at, legacy_verified.updated_at);
+
+    // Negative 3: DB lacks source_hash + old output unavailable + new `.md` has no `source_sha256` => safe reconvert.
+    let migrated_fallback = state
+        .storage
+        .get_task(&fallback_reconvert.id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(migrated_fallback.status, JobStatus::Queued);
+    assert_eq!(
+        migrated_fallback.output_path.as_deref().map(Path::new),
+        Some(canonical_new_root.join("fallback-reconvert.md").as_path())
+    );
 }
 
 #[tokio::test]

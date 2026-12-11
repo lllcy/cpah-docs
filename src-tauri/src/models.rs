@@ -290,6 +290,8 @@ pub struct TaskRecord {
     pub engine: ConversionEngine,
     pub status: JobStatus,
     pub output_path: Option<String>,
+    #[serde(default, skip_serializing)]
+    pub output_hash: Option<String>,
     pub error: Option<String>,
     pub error_code: Option<String>,
     pub error_title: Option<String>,

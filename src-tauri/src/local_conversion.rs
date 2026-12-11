@@ -1,4 +1,4 @@
-use crate::converter::{ConversionArtifact, ConversionAsset};
+use crate::converter::{ConversionArtifact, ConversionAsset, ConversionWarning};
 use anydoc::model::{Block, CellSlot, Document, ImageSource, Inline};
 use anyhow::{Context, Result, bail};
 use std::collections::HashMap;
@@ -148,10 +148,7 @@ fn convert_in_memory(source: &Path) -> Result<LocalConversion> {
             Ok(markdown) => ConversionArtifact {
                 markdown,
                 assets: Vec::new(),
-                warnings: vec![
-                    "PDF 已在本地提取文字和表格；插图使用解析器原生占位，不导出图片附件。"
-                        .to_string(),
-                ],
+                warnings: Vec::new(),
             },
             Err(anydoc::ConvertError::NeedsOcr { pages, page_count }) => {
                 return Ok(LocalConversion::NeedsOcr { pages, page_count });
@@ -196,7 +193,7 @@ fn convert_text(bytes: &[u8], extension: &str) -> Result<ConversionArtifact> {
         warnings: result
             .warnings
             .into_iter()
-            .map(|warning| warning.message)
+            .map(|warning| ConversionWarning::with_location(warning.message, warning.location))
             .collect(),
     })
 }
@@ -230,9 +227,9 @@ fn render_document(mut document: Document) -> Result<ConversionArtifact> {
     let warnings = if missing_images == 0 {
         Vec::new()
     } else {
-        vec![format!(
+        vec![ConversionWarning::new(format!(
             "{missing_images} 处图片缺少可读取的资源，仅保留替代文字。"
-        )]
+        ))]
     };
     Ok(ConversionArtifact {
         markdown: anydoc::document_to_markdown(&document),

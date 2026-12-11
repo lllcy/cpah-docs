@@ -3,6 +3,7 @@ use crate::models::{ConversionEngine, TaskRecord, WatchProfile};
 use anyhow::{Context, Result, bail};
 use chrono::Utc;
 use sha2::{Digest, Sha256};
+use std::collections::HashMap;
 use std::ffi::OsString;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -22,11 +23,33 @@ pub struct ConversionAsset {
     pub bytes: Vec<u8>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConversionWarning {
+    pub message: String,
+    pub location: Option<String>,
+}
+
+impl ConversionWarning {
+    pub fn new(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            location: None,
+        }
+    }
+
+    pub fn with_location(message: impl Into<String>, location: Option<String>) -> Self {
+        Self {
+            message: message.into(),
+            location,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct ConversionArtifact {
     pub markdown: String,
     pub assets: Vec<ConversionAsset>,
-    pub warnings: Vec<String>,
+    pub warnings: Vec<ConversionWarning>,
 }
 
 #[derive(Debug, Clone)]
@@ -239,8 +262,25 @@ pub fn write_artifact(
         }
     }
 
-    let frontmatter = build_frontmatter(task, &artifact.warnings)?;
-    let complete = format!("{frontmatter}\n{}", markdown.trim_start());
+    let frontmatter = build_frontmatter(task)?;
+    let summarized_warnings = summarize_warnings(&artifact.warnings);
+    if !summarized_warnings.is_empty() {
+        tracing::warn!(
+            source = %task.relative_path,
+            raw_warnings = artifact.warnings.len(),
+            summarized_warnings = summarized_warnings.len(),
+            warnings = ?summarized_warnings,
+            "document conversion produced warnings"
+        );
+    }
+    let body = markdown.trim_start();
+    let complete = if summarized_warnings.is_empty() {
+        format!("{frontmatter}\n{body}")
+    } else {
+        let body = body.trim_end_matches(['\r', '\n']);
+        let footer = format_warning_footer(&summarized_warnings);
+        format!("{frontmatter}\n{body}\n\n{footer}")
+    };
     let asset_backup = if artifact.assets.is_empty() {
         None
     } else {
@@ -302,16 +342,7 @@ pub fn write_multipart_artifact(
     ensure_output_is_safe(profile, &temporary_asset_dir)?;
     ensure_output_is_safe(profile, &temporary_markdown)?;
 
-    let warnings = vec![format!(
-        "MinerU 已按限制分为 {} 个页段解析（第 {}-{} 页）",
-        parts.len(),
-        parts
-            .first()
-            .map(|part| part.page_start)
-            .unwrap_or_default(),
-        parts.last().map(|part| part.page_end).unwrap_or_default()
-    )];
-    let frontmatter = build_frontmatter(task, &warnings)?;
+    let frontmatter = build_frontmatter(task)?;
     let result = (|| -> Result<(bool, Option<PathBuf>)> {
         let mut markdown_file = fs::OpenOptions::new()
             .write(true)
@@ -480,7 +511,7 @@ pub fn write_staged_mineru_artifact(
             .write(true)
             .create_new(true)
             .open(&temporary_markdown)?;
-        markdown_file.write_all(build_frontmatter(task, &[])?.as_bytes())?;
+        markdown_file.write_all(build_frontmatter(task)?.as_bytes())?;
         markdown_file.write_all(b"\n")?;
         write_staged_markdown_body(
             &mut markdown_file,
@@ -693,15 +724,221 @@ pub fn remove_generated_output(
     Ok(())
 }
 
-fn build_frontmatter(task: &TaskRecord, warnings: &[String]) -> Result<String> {
+const MAX_WARNING_GROUPS: usize = 5;
+const MAX_WARNING_SAMPLE_LOCATIONS: usize = 3;
+const MAX_WARNING_LINE_CHARS: usize = 120;
+const MAX_WARNING_LOCATION_CHARS: usize = 24;
+const MAX_WARNING_SUMMARY_BYTES: usize = 1024;
+const WARNING_FOOTER_HEADER: &str = "---\n> **转换提醒**\n";
+const WARNING_LINE_PREFIX: &str = "> - ";
+
+fn build_frontmatter(task: &TaskRecord) -> Result<String> {
     let relative = serde_json::to_string(&task.relative_path)?;
-    let hash = serde_json::to_string(task.source_hash.as_deref().unwrap_or_default())?;
-    let warning_json = serde_json::to_string(warnings)?;
-    Ok(format!(
-        "---\nsource: {relative}\nsource_sha256: {hash}\nconverter: {}\nconverted_at: {}\nwarnings: {warning_json}\n---\n",
-        task.engine.as_str(),
-        Utc::now().to_rfc3339(),
-    ))
+    Ok(format!("---\nsource: {relative}\n---\n"))
+}
+
+struct WarningGroup {
+    message: String,
+    count: usize,
+    sample_locations: Vec<String>,
+}
+
+pub(crate) fn summarize_warnings(warnings: &[ConversionWarning]) -> Vec<String> {
+    let mut groups: Vec<WarningGroup> = Vec::new();
+    let mut index_by_message: HashMap<String, usize> = HashMap::new();
+
+    for warning in warnings {
+        let message = sanitize_warning_text(&warning.message);
+        if message.is_empty() {
+            continue;
+        }
+
+        if let Some(&group_index) = index_by_message.get(&message) {
+            let group = &mut groups[group_index];
+            group.count += 1;
+            if group.sample_locations.len() < MAX_WARNING_SAMPLE_LOCATIONS
+                && let Some(location) = warning
+                    .location
+                    .as_deref()
+                    .map(sanitize_warning_text)
+                    .filter(|value| !value.is_empty())
+                && !group.sample_locations.contains(&location)
+            {
+                group.sample_locations.push(location);
+            }
+        } else {
+            let group_index = groups.len();
+            index_by_message.insert(message.clone(), group_index);
+            let sample_locations = warning
+                .location
+                .as_deref()
+                .map(sanitize_warning_text)
+                .filter(|value| !value.is_empty())
+                .into_iter()
+                .collect();
+            groups.push(WarningGroup {
+                message,
+                count: 1,
+                sample_locations,
+            });
+        }
+    }
+
+    if groups.is_empty() {
+        return Vec::new();
+    }
+
+    let mut used_bytes = WARNING_FOOTER_HEADER.len();
+    let mut lines = Vec::new();
+
+    for (index, group) in groups.iter().take(MAX_WARNING_GROUPS).enumerate() {
+        let candidate = format_warning_group(group);
+        let candidate_bytes = WARNING_LINE_PREFIX.len() + candidate.len() + 1;
+        let remaining_after = groups.len().saturating_sub(index + 1);
+        let omitted_reserve = if remaining_after > 0 {
+            WARNING_LINE_PREFIX.len() + omitted_warning_line(remaining_after).len() + 1
+        } else {
+            0
+        };
+
+        if used_bytes + candidate_bytes + omitted_reserve <= MAX_WARNING_SUMMARY_BYTES {
+            used_bytes += candidate_bytes;
+            lines.push(candidate);
+        } else {
+            if lines.is_empty() {
+                let max_line_bytes = MAX_WARNING_SUMMARY_BYTES
+                    .saturating_sub(used_bytes + WARNING_LINE_PREFIX.len() + 1 + omitted_reserve);
+                let clipped = truncate_utf8_bytes(&candidate, max_line_bytes);
+                if !clipped.is_empty() {
+                    lines.push(clipped);
+                }
+            }
+            break;
+        }
+    }
+
+    let omitted = groups.len().saturating_sub(lines.len());
+    if omitted > 0 {
+        lines.push(omitted_warning_line(omitted));
+    }
+
+    lines
+}
+
+fn format_warning_footer(lines: &[String]) -> String {
+    let mut output = String::from(WARNING_FOOTER_HEADER);
+    for line in lines {
+        output.push_str(WARNING_LINE_PREFIX);
+        output.push_str(line);
+        output.push('\n');
+    }
+    output
+}
+
+fn omitted_warning_line(omitted: usize) -> String {
+    format!("另有 {omitted} 类转换提醒已省略")
+}
+
+fn format_warning_group(group: &WarningGroup) -> String {
+    let locations = group
+        .sample_locations
+        .iter()
+        .map(|loc| truncate_chars(loc, MAX_WARNING_LOCATION_CHARS))
+        .collect::<Vec<_>>();
+    let message_chars = group.message.chars().count();
+
+    let candidates = warning_suffix_candidates(group.count, &locations);
+    for suffix in &candidates {
+        if message_chars + suffix.chars().count() <= MAX_WARNING_LINE_CHARS {
+            return format!("{}{suffix}", group.message);
+        }
+    }
+
+    // Message itself is too long to fit alongside any candidate suffix; keep
+    // the shortest closed suffix (e.g. `（共 N 处）`) and truncate the message.
+    let minimal_suffix = candidates.last().cloned().unwrap_or_default();
+    let bounded_suffix = truncate_closed_suffix(&minimal_suffix, MAX_WARNING_LINE_CHARS / 2);
+    let max_message_chars = MAX_WARNING_LINE_CHARS.saturating_sub(bounded_suffix.chars().count());
+    let bounded_message = truncate_chars(&group.message, max_message_chars);
+    format!("{bounded_message}{bounded_suffix}")
+}
+
+fn warning_suffix_candidates(count: usize, locations: &[String]) -> Vec<String> {
+    if count <= 1 {
+        if let Some(location) = locations.first() {
+            vec![format!("（位置：{location}）"), String::new()]
+        } else {
+            vec![String::new()]
+        }
+    } else {
+        let mut candidates = Vec::with_capacity(locations.len() + 1);
+        for take in (1..=locations.len()).rev() {
+            let sample = locations[..take].join("、");
+            if count > take {
+                candidates.push(format!("（共 {count} 处，示例：{sample} 等）"));
+            } else {
+                candidates.push(format!("（共 {count} 处，示例：{sample}）"));
+            }
+        }
+        candidates.push(format!("（共 {count} 处）"));
+        candidates
+    }
+}
+
+fn truncate_closed_suffix(suffix: &str, max_chars: usize) -> String {
+    if suffix.chars().count() <= max_chars {
+        return suffix.to_string();
+    }
+    if suffix.starts_with('（') && suffix.ends_with('）') {
+        if max_chars < 3 {
+            return String::new();
+        }
+        let mut out = suffix.chars().take(max_chars - 2).collect::<String>();
+        out.push('…');
+        out.push('）');
+        return out;
+    }
+    truncate_chars(suffix, max_chars)
+}
+
+fn sanitize_warning_text(value: &str) -> String {
+    let cleaned = value
+        .chars()
+        .map(|ch| if ch.is_control() { ' ' } else { ch })
+        .collect::<String>();
+    cleaned.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn truncate_chars(value: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    if value.chars().count() <= max_chars {
+        return value.to_string();
+    }
+    if max_chars == 1 {
+        return "…".to_string();
+    }
+    let mut truncated = value.chars().take(max_chars - 1).collect::<String>();
+    truncated.push('…');
+    truncated
+}
+
+fn truncate_utf8_bytes(value: &str, max_bytes: usize) -> String {
+    if value.len() <= max_bytes {
+        return value.to_string();
+    }
+    const ELLIPSIS: &str = "…";
+    if max_bytes < ELLIPSIS.len() {
+        return String::new();
+    }
+    let mut end = max_bytes - ELLIPSIS.len();
+    while end > 0 && !value.is_char_boundary(end) {
+        end -= 1;
+    }
+    let mut truncated = value[..end].to_string();
+    truncated.push_str(ELLIPSIS);
+    truncated
 }
 
 fn sanitize_relative_path(path: &Path) -> Result<PathBuf> {
@@ -877,6 +1114,7 @@ mod tests {
             engine: ConversionEngine::Mineru,
             status: JobStatus::Converting,
             output_path: Some(output.to_string_lossy().to_string()),
+            output_hash: None,
             error: None,
             error_code: None,
             error_title: None,
@@ -1273,6 +1511,12 @@ mod tests {
         write_multipart_artifact(&profile, &multipart_task(&output), &parts).unwrap();
 
         let markdown = fs::read_to_string(&output).unwrap();
+        let frontmatter = crate::knowledge_index::frontmatter_yaml(&markdown).unwrap();
+        assert_eq!(frontmatter, "source: \"report.pdf\"\n");
+        assert!(!frontmatter.contains("source_sha256:"));
+        assert!(!frontmatter.contains("converter:"));
+        assert!(!frontmatter.contains("converted_at:"));
+        assert!(!frontmatter.contains("warnings:"));
         assert_eq!(markdown.lines().filter(|line| *line == "---").count(), 2);
         assert!(!markdown.contains("source: mineru-one"));
         assert!(!markdown.contains("source: mineru-two"));
@@ -1319,6 +1563,12 @@ mod tests {
         write_staged_mineru_artifact(&profile, &multipart_task(&output), &stage).unwrap();
 
         let markdown = fs::read_to_string(&output).unwrap();
+        let frontmatter = crate::knowledge_index::frontmatter_yaml(&markdown).unwrap();
+        assert_eq!(frontmatter, "source: \"report.pdf\"\n");
+        assert!(!frontmatter.contains("source_sha256:"));
+        assert!(!frontmatter.contains("converter:"));
+        assert!(!frontmatter.contains("converted_at:"));
+        assert!(!frontmatter.contains("warnings:"));
         assert_eq!(markdown.lines().filter(|line| *line == "---").count(), 2);
         assert!(markdown.contains("direct.assets/images/chart.png"));
         assert!(!markdown.contains("part-0001"));
@@ -1326,5 +1576,224 @@ mod tests {
             fs::read(output_root.join("direct.assets/images/chart.png")).unwrap(),
             b"chart"
         );
+    }
+
+    #[test]
+    fn frontmatter_only_writes_source_without_legacy_fields_or_empty_warning_footer() {
+        let temporary = tempfile::tempdir().unwrap();
+        let input = temporary.path().join("input");
+        let output_root = temporary.path().join("output");
+        fs::create_dir_all(&input).unwrap();
+        fs::create_dir_all(&output_root).unwrap();
+        let profile = WatchProfile {
+            input_dir: input.to_string_lossy().to_string(),
+            output_dir: output_root.to_string_lossy().to_string(),
+            ..profile()
+        };
+        let output = output_root.join("report.md");
+        let mut task = multipart_task(&output);
+        task.relative_path = "nested/report.xlsx".to_string();
+        task.engine = ConversionEngine::Anydoc;
+
+        write_artifact(
+            &profile,
+            &task,
+            ConversionArtifact {
+                markdown: "# Heading\n\nBody text\n".to_string(),
+                assets: Vec::new(),
+                warnings: Vec::new(),
+            },
+        )
+        .unwrap();
+
+        let markdown = fs::read_to_string(&output).unwrap();
+        assert_eq!(
+            markdown,
+            "---\nsource: \"nested/report.xlsx\"\n---\n\n# Heading\n\nBody text\n"
+        );
+        assert!(!markdown.contains("source_sha256:"));
+        assert!(!markdown.contains("converter:"));
+        assert!(!markdown.contains("converted_at:"));
+        assert!(!markdown.contains("warnings:"));
+        assert!(!markdown.contains("转换提醒"));
+    }
+
+    #[test]
+    fn warnings_are_deduplicated_bounded_and_appended_to_markdown_footer() {
+        let temporary = tempfile::tempdir().unwrap();
+        let input = temporary.path().join("input");
+        let output_root = temporary.path().join("output");
+        fs::create_dir_all(&input).unwrap();
+        fs::create_dir_all(&output_root).unwrap();
+        let profile = WatchProfile {
+            input_dir: input.to_string_lossy().to_string(),
+            output_dir: output_root.to_string_lossy().to_string(),
+            ..profile()
+        };
+        let output = output_root.join("broken.md");
+        let mut task = multipart_task(&output);
+        task.relative_path = "finance/broken.xlsx".to_string();
+        task.engine = ConversionEngine::Anytomd;
+
+        let mut warnings = Vec::new();
+        for row in 1..=500 {
+            warnings.push(ConversionWarning::with_location(
+                "cell contains error: #REF!",
+                Some(format!("Sheet1!A{row}")),
+            ));
+        }
+        for row in 1..=12 {
+            warnings.push(ConversionWarning::with_location(
+                "cell contains error: #DIV/0!",
+                Some(format!("Sheet2!B{row}")),
+            ));
+        }
+        warnings.push(ConversionWarning::new("line1\n# injected heading\r\nline2"));
+        warnings.push(ConversionWarning::new("超长告警内容".repeat(40)));
+        warnings.push(ConversionWarning::with_location(
+            "decoded from windows-1252 encoding (fallback)",
+            Some("body".to_string()),
+        ));
+        warnings.push(ConversionWarning::new("warning group six"));
+        warnings.push(ConversionWarning::new("warning group seven"));
+
+        let summarized = summarize_warnings(&warnings);
+        let footer = format_warning_footer(&summarized);
+        assert!(
+            footer.len() <= MAX_WARNING_SUMMARY_BYTES,
+            "footer_bytes={}",
+            footer.len()
+        );
+        assert!(summarized.len() <= MAX_WARNING_GROUPS + 1);
+        for line in &summarized {
+            assert!(
+                line.chars().count() <= MAX_WARNING_LINE_CHARS,
+                "line exceeded char limit ({}): {line}",
+                line.chars().count()
+            );
+            assert!(!line.contains('\n') && !line.contains('\r'));
+        }
+        assert!(summarized[0].contains("cell contains error: #REF!"));
+        assert!(summarized[0].contains("共 500 处"));
+        assert!(summarized[0].contains("Sheet1!A1、Sheet1!A2、Sheet1!A3"));
+        assert!(!summarized[0].contains("Sheet1!A4"));
+        assert!(
+            summarized.last().is_some_and(
+                |line| line.starts_with("另有 ") && line.ends_with(" 类转换提醒已省略")
+            ),
+            "{summarized:?}"
+        );
+
+        write_artifact(
+            &profile,
+            &task,
+            ConversionArtifact {
+                markdown: "## Sheet1\n\n| A |\n| --- |\n| #REF! |\n".to_string(),
+                assets: Vec::new(),
+                warnings,
+            },
+        )
+        .unwrap();
+
+        let markdown = fs::read_to_string(&output).unwrap();
+        let frontmatter = crate::knowledge_index::frontmatter_yaml(&markdown).unwrap();
+        assert_eq!(frontmatter, "source: \"finance/broken.xlsx\"\n");
+        assert!(!frontmatter.contains("warnings"));
+        assert!(markdown.contains("\n\n---\n> **转换提醒**\n> - "));
+        assert!(markdown.contains("共 500 处"));
+        assert!(!markdown.contains("\n# injected heading"));
+    }
+
+    #[test]
+    fn warning_budget_truncates_cjk_groups_within_1kib_and_utf8_helper_is_safe() {
+        let warnings = ['甲', '乙', '丙', '丁', '戊']
+            .into_iter()
+            .map(|ch| ConversionWarning::new(ch.to_string().repeat(120)))
+            .collect::<Vec<_>>();
+
+        let summarized = summarize_warnings(&warnings);
+        let footer = format_warning_footer(&summarized);
+        assert!(
+            footer.len() <= MAX_WARNING_SUMMARY_BYTES,
+            "footer exceeded 1 KiB: {} bytes",
+            footer.len()
+        );
+        // Each 120-char CJK line is ~365 bytes, so 5 lines (~1825 B) must drop some groups.
+        assert!(summarized.len() < 5, "{summarized:?}");
+        let kept_groups = summarized.len() - 1;
+        let expected_omitted = 5 - kept_groups;
+        assert_eq!(
+            summarized.last().map(String::as_str),
+            Some(format!("另有 {expected_omitted} 类转换提醒已省略").as_str())
+        );
+
+        let clipped = truncate_utf8_bytes("中文多字节截断测试", 10);
+        assert!(clipped.len() <= 10);
+        assert!(clipped.ends_with('…'));
+        assert!(truncate_utf8_bytes("中文", 2).is_empty());
+    }
+
+    #[test]
+    fn warning_step_down_never_leaves_unclosed_parentheses() {
+        let long_message = "a".repeat(95);
+        let warnings = vec![
+            ConversionWarning::with_location(long_message.clone(), Some("SheetOne!A1".into())),
+            ConversionWarning::with_location(long_message.clone(), Some("SheetOne!A2".into())),
+            ConversionWarning::with_location(long_message.clone(), Some("SheetOne!A3".into())),
+            ConversionWarning::with_location(long_message, Some("SheetOne!A4".into())),
+        ];
+        let summarized = summarize_warnings(&warnings);
+        assert_eq!(summarized.len(), 1);
+        let line = &summarized[0];
+        assert!(line.chars().count() <= MAX_WARNING_LINE_CHARS);
+        assert_eq!(line.matches('（').count(), line.matches('）').count());
+        assert!(line.ends_with('）'), "{line}");
+        assert!(line.contains("共 4 处"), "{line}");
+        // Should step down from 3 locations to 1 location rather than slicing mid-parenthesis.
+        assert!(line.contains("SheetOne!A1"), "{line}");
+        assert!(!line.contains("SheetOne!A3"), "{line}");
+
+        // Even when message alone exceeds 120 chars, suffix stays closed `（共 N 处）`.
+        let very_long = "超".repeat(140);
+        let very_long_warnings = vec![
+            ConversionWarning::with_location(very_long.clone(), Some("Sheet1!A1".into())),
+            ConversionWarning::with_location(very_long, Some("Sheet1!A2".into())),
+        ];
+        let summarized_long = summarize_warnings(&very_long_warnings);
+        assert_eq!(summarized_long.len(), 1);
+        let long_line = &summarized_long[0];
+        assert!(long_line.chars().count() <= MAX_WARNING_LINE_CHARS);
+        assert_eq!(
+            long_line.matches('（').count(),
+            long_line.matches('）').count()
+        );
+        assert!(long_line.ends_with("（共 2 处）"), "{long_line}");
+    }
+
+    #[test]
+    fn build_frontmatter_round_trips_special_characters_through_yaml_parsers() {
+        use std::str::FromStr;
+
+        let special_paths = [
+            r#"folder\sub "quoted": #1\报告.xlsx"#,
+            "line1\nline2: [bracket] & *anchor",
+            "中文 目录/2026: 'single' & \"double\" #tag.pdf",
+        ];
+        let mut task = multipart_task(Path::new("out.md"));
+        for relative in special_paths {
+            task.relative_path = relative.to_string();
+            let frontmatter = build_frontmatter(&task).unwrap();
+            let yaml = crate::knowledge_index::frontmatter_yaml(&frontmatter).unwrap();
+
+            let parsed: serde_yaml_ng::Value = serde_yaml_ng::from_str(yaml).unwrap();
+            assert_eq!(
+                parsed.get("source").and_then(serde_yaml_ng::Value::as_str),
+                Some(relative)
+            );
+            assert_eq!(parsed.as_mapping().unwrap().len(), 1);
+
+            let editable = yaml_edit::Document::from_str(yaml).unwrap();
+            assert!(editable.as_mapping().is_some());
+        }
     }
 }

@@ -1,5 +1,5 @@
 use super::{MAX_ASSET_BYTES, asset_extension, convert_text};
-use crate::converter::{ConversionArtifact, ConversionAsset};
+use crate::converter::{ConversionArtifact, ConversionAsset, ConversionWarning};
 use anyhow::{Context, Result, bail};
 use encoding_rs::{Encoding, UTF_8};
 use mailparse::{MailHeaderMap, ParsedMail};
@@ -129,9 +129,9 @@ fn convert_with_asset_limit(bytes: &[u8], asset_limit: usize) -> Result<Conversi
     let mut artifact = convert_text(document.html().as_bytes(), "html")?;
     artifact.assets = assets;
     if missing_images {
-        artifact
-            .warnings
-            .push("MHTML 中部分图片资源缺失，仅保留原始引用。".to_string());
+        artifact.warnings.push(ConversionWarning::new(
+            "MHTML 中部分图片资源缺失，仅保留原始引用。",
+        ));
     }
     Ok(artifact)
 }

@@ -925,6 +925,7 @@ mod tests {
             engine: ConversionEngine::Mineru,
             status: JobStatus::Converting,
             output_path: Some(output.to_string_lossy().to_string()),
+            output_hash: None,
             error: None,
             error_code: None,
             error_title: None,
