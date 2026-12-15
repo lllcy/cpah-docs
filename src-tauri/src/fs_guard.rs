@@ -1,6 +1,6 @@
 use anyhow::{Context, Result, bail};
 use std::fs;
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Component, Path, PathBuf};
 use walkdir::DirEntry;
 
@@ -177,7 +177,12 @@ pub fn is_loopback_service_url(value: &str) -> bool {
         .unwrap_or(false)
 }
 
-fn is_disallowed_remote_ip(ip: IpAddr, allow_loopback: bool) -> bool {
+fn is_shared_cgnat(v4: Ipv4Addr) -> bool {
+    let octets = v4.octets();
+    octets[0] == 100 && (octets[1] & 0b1100_0000) == 64
+}
+
+pub fn is_disallowed_remote_ip(ip: IpAddr, allow_loopback: bool) -> bool {
     if ip.is_unspecified() || ip.is_multicast() {
         return true;
     }
@@ -186,7 +191,7 @@ fn is_disallowed_remote_ip(ip: IpAddr, allow_loopback: bool) -> bool {
             if v4.is_loopback() {
                 return !allow_loopback;
             }
-            v4.is_link_local() || (!allow_loopback && v4.is_private())
+            v4.is_link_local() || v4.is_private() || v4.is_broadcast() || is_shared_cgnat(v4)
         }
         IpAddr::V6(v6) => {
             if let Some(v4) = v6.to_ipv4_mapped() {
@@ -197,9 +202,68 @@ fn is_disallowed_remote_ip(ip: IpAddr, allow_loopback: bool) -> bool {
             }
             let is_link_local = (v6.segments()[0] & 0xffc0) == 0xfe80;
             let is_unique_local = (v6.segments()[0] & 0xfe00) == 0xfc00;
-            is_link_local || (!allow_loopback && is_unique_local)
+            is_link_local || is_unique_local
         }
     }
+}
+
+#[derive(Debug, Clone)]
+pub struct ValidatedTransferTarget {
+    pub url: reqwest::Url,
+    pub host: String,
+    pub resolved_addrs: Vec<SocketAddr>,
+}
+
+/// Validates a transfer/update URL AND resolves DNS, rejecting any host that
+/// resolves to a disallowed (loopback/private/link-local/CGNAT/multicast) IP.
+/// Returns the pinned socket addresses so callers can bind reqwest directly to
+/// the verified IPs and prevent DNS rebinding.
+pub async fn resolve_and_validate_transfer_url(
+    value: &str,
+    label: &str,
+    allow_loopback: bool,
+) -> Result<ValidatedTransferTarget> {
+    validate_transfer_url(value, label, allow_loopback)?;
+    let parsed =
+        reqwest::Url::parse(value.trim()).map_err(|_| anyhow::anyhow!("{label}格式无效"))?;
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| anyhow::anyhow!("{label}缺少有效主机名"))?;
+    let clean_host = host
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .to_string();
+    let port = parsed
+        .port_or_known_default()
+        .ok_or_else(|| anyhow::anyhow!("{label}缺少有效端口"))?;
+    let allow_loopback_ip = allow_loopback && is_loopback_host(&clean_host);
+
+    let resolved: Vec<SocketAddr> = if let Ok(ip) = clean_host.parse::<IpAddr>() {
+        if is_disallowed_remote_ip(ip, allow_loopback_ip) {
+            bail!("{label}指向不允许的网络地址");
+        }
+        vec![SocketAddr::new(ip, port)]
+    } else {
+        let addrs: Vec<SocketAddr> = tokio::net::lookup_host((clean_host.as_str(), port))
+            .await
+            .map_err(|_| anyhow::anyhow!("{label}域名解析失败"))?
+            .collect();
+        if addrs.is_empty() {
+            bail!("{label}域名未返回任何有效地址");
+        }
+        for addr in &addrs {
+            if is_disallowed_remote_ip(addr.ip(), allow_loopback_ip) {
+                bail!("{label}解析到不允许的内网或本地回环地址");
+            }
+        }
+        addrs
+    };
+
+    Ok(ValidatedTransferTarget {
+        url: parsed,
+        host: clean_host,
+        resolved_addrs: resolved,
+    })
 }
 
 /// Validates a remote service Base URL (HTTPS required for non-loopback hosts,
@@ -326,5 +390,31 @@ mod tests {
 
         // Local mock service explicitly allows loopback HTTP transfer URLs.
         assert!(validate_transfer_url("http://127.0.0.1:8080/upload", "上传地址", true).is_ok());
+        // Even in loopback test mode, private non-loopback and CGNAT IPs are blocked.
+        assert!(validate_transfer_url("https://10.0.0.1/file.exe", "下载地址", true).is_err());
+        assert!(validate_transfer_url("https://100.64.0.1/file.exe", "下载地址", false).is_err());
+    }
+
+    #[tokio::test]
+    async fn resolve_and_validate_pins_loopback_when_allowed_and_blocks_otherwise() {
+        let allowed =
+            resolve_and_validate_transfer_url("http://127.0.0.1:8080/test", "下载地址", true)
+                .await
+                .unwrap();
+        assert_eq!(allowed.host, "127.0.0.1");
+        assert_eq!(allowed.resolved_addrs.len(), 1);
+
+        // Localhost domain resolves to loopback and must be rejected when allow_loopback=false.
+        assert!(
+            resolve_and_validate_transfer_url("https://localhost/test", "下载地址", false)
+                .await
+                .is_err()
+        );
+        // Even with allow_loopback=true, private RFC1918 targets are rejected.
+        assert!(
+            resolve_and_validate_transfer_url("https://192.168.1.10/test", "下载地址", true)
+                .await
+                .is_err()
+        );
     }
 }

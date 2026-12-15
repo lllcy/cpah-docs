@@ -48,6 +48,7 @@ export function reconcileRefreshedSettings(
     classificationPaused: remote.classificationPaused,
     mineruConfigured: remote.mineruConfigured,
     agent: remote.agent,
+    update: remote.update,
   };
   return {
     settings: { ...current, ...runtimeFlags },

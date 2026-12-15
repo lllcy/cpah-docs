@@ -19,6 +19,7 @@ export const emptySettings: AppSettings = {
   mineruConfigured: false,
   enabledExtensions: ["md", "doc", "docx", "docm", "xlsx", "xls", "xlsm", "xlsb", "ppt", "pps", "pot", "pptx", "pptm", "ppsx", "ppsm", "odt", "ods", "odp", "rtf", "epub", "html", "htm", "mhtml", "mht", "csv", "txt", "pdf", "png", "jpg", "jpeg", "webp", "bmp"],
   agent: { modelType: "llm", baseUrl: "https://api.openai.com/v1", model: "", configured: false, concurrency: 1 },
+  update: { channel: "stable", skippedVersion: null, apiBaseUrl: null },
 };
 
 export const activeStatuses: JobStatus[] = [
@@ -65,6 +66,7 @@ export const previewDashboard: Dashboard = {
     mineruConfigured: true,
     enabledExtensions: ["md", "doc", "docx", "docm", "xlsx", "xls", "xlsm", "xlsb", "ppt", "pps", "pot", "pptx", "pptm", "ppsx", "ppsm", "odt", "ods", "odp", "rtf", "epub", "html", "htm", "mhtml", "mht", "csv", "txt", "pdf", "png", "jpg", "jpeg", "webp", "bmp"],
     agent: { modelType: "llm", baseUrl: "https://api.openai.com/v1", model: "gpt-4.1-mini", configured: true, concurrency: 1 },
+    update: { channel: "stable", skippedVersion: null, apiBaseUrl: null },
     profiles: [
       {
         id: "profile-finance",

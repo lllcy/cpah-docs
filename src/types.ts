@@ -2,6 +2,99 @@ export type FileAction = "convert" | "classify";
 export type DeletePolicy = "trash" | "keep" | "delete";
 export type TagSelectionMode = "single" | "multiple";
 export type ClassificationModelType = "llm" | "decision";
+export type UpdateChannel = "stable" | "preview";
+export type UpdateSourceKind = "strapi" | "github_releases";
+export type InstallerType = "portable_exe" | "nsis" | "msi" | "zip" | "dmg";
+export type ReleaseCheckStatus =
+  | "success"
+  | "no_releases"
+  | "truncated_uncertain"
+  | "network_error"
+  | "timeout"
+  | "invalid_response";
+export type UpdateDownloadStatus = "succeeded" | "cancelled" | "failed";
+
+export interface UpdateSettings {
+  channel: UpdateChannel;
+  skippedVersion?: string | null;
+  apiBaseUrl?: string | null;
+}
+
+export interface ReleaseNoteEntry {
+  version: string;
+  releaseDate?: string | null;
+  releaseNotes: string;
+  mandatory: boolean;
+}
+
+export interface ReleaseDetail {
+  version: string;
+  rawVersion: string;
+  channel: UpdateChannel;
+  releaseDate?: string | null;
+  releaseNotes: string;
+  downloadUrl?: string | null;
+  fallbackUrl?: string | null;
+  sha256?: string | null;
+  fileSize?: number | null;
+  mandatory: boolean;
+  minSupportedVersion?: string | null;
+  installerType: InstallerType;
+}
+
+export interface UpdateCheckResponse {
+  status: ReleaseCheckStatus;
+  sourceKind: UpdateSourceKind;
+  currentVersion: string;
+  channel: UpdateChannel;
+  isUpdateAvailable: boolean;
+  isMandatory: boolean;
+  belowMinSupported: boolean;
+  isSkipped: boolean;
+  supportsInAppInstall: boolean;
+  historyTruncated?: boolean;
+  latestRelease?: ReleaseDetail | null;
+  includedReleases: ReleaseNoteEntry[];
+  aggregatedReleaseNotes: string;
+  manualDownloadUrl: string;
+  inAppUnavailableReason?: string | null;
+  errorMessage?: string | null;
+  checkedAt: string;
+}
+
+export interface DownloadProgressEvent {
+  operationId?: number;
+  phase: "downloading" | "verifying" | "verified" | "failed" | "cancelled";
+  bytesReceived: number;
+  totalBytes?: number | null;
+  percentage?: number | null;
+  bytesPerSecond: number;
+  usingFallback: boolean;
+}
+
+export interface UpdateDownloadResult {
+  operationId?: number;
+  status: UpdateDownloadStatus;
+  channel?: UpdateChannel | null;
+  version?: string | null;
+  installerType?: InstallerType | null;
+  fileSize?: number | null;
+  verifiedSha256?: string | null;
+  usedFallback: boolean;
+  errorMessage?: string | null;
+}
+
+export interface UpdateInstallResult {
+  action:
+    | "launched_installer"
+    | "launched_portable_updater"
+    | "open_browser"
+    | "protected_directory"
+    | "manual_msi_install";
+  usedElevation: boolean;
+  shouldExit: boolean;
+  message: string;
+}
 
 export interface CategoryLabel {
   id: string;
@@ -42,6 +135,7 @@ export interface AppSettings {
   mineruConfigured: boolean;
   enabledExtensions: string[];
   agent: AgentSettings;
+  update?: UpdateSettings;
 }
 
 export type JobStatus =

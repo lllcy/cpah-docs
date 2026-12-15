@@ -8,7 +8,7 @@ use crate::fs_guard::{
 use crate::index_runtime::IndexRuntimeMessage;
 use crate::models::{
     AgentSettings, AppSettings, ClassificationModelType, Dashboard, HealthReport, JobStatus,
-    TagJobRecord, TagJobStatus, TaggingConfig, TaggingImpact,
+    TagJobRecord, TagJobStatus, TaggingConfig, TaggingImpact, UpdateChannel, UpdateSettings,
 };
 use crate::runtime::RuntimeMessage;
 use crate::state::{AppState, ProfileRuntimeControl};
@@ -17,10 +17,18 @@ use crate::tag_runtime::{self, TagRuntimeMessage};
 use crate::tagging::{
     schema_hash, test_classification_connection, validate_agent_base_url, validate_tagging_config,
 };
+use crate::updater::client::UpdateCheckResponse;
+use crate::updater::downloader::UpdateDownloadResult;
+#[cfg(windows)]
+use crate::updater::installer::{PortablePreflight, prepare_portable_install};
+use crate::updater::installer::{
+    UpdateInstallResult, prepare_manual_msi_install, reverify_staged_package,
+};
+use crate::updater::{UPDATE_PROGRESS_EVENT, UpdateManager};
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use tauri::{AppHandle, State};
+use tauri::{AppHandle, Emitter, State};
 use tauri_plugin_opener::OpenerExt;
 use uuid::Uuid;
 
@@ -379,6 +387,7 @@ async fn save_settings_serialized(
         AppState::read_mineru_token().is_ok_and(|token| !token.trim().is_empty());
     // Publish the new settings and runtime controls under the same lock.
     settings.agent = live.agent.clone();
+    settings.update = live.update.clone();
     settings.monitoring_paused = live.monitoring_paused;
     settings.paused = live.paused;
     settings.classification_paused = live.classification_paused;
@@ -561,6 +570,270 @@ pub async fn open_managed_path(
 pub fn open_mineru_token_page(app: AppHandle) -> CommandResult<()> {
     app.opener()
         .open_url(MINERU_TOKEN_PAGE_URL, None::<String>)
+        .map_err(display_error)
+}
+
+#[tauri::command]
+pub async fn check_for_updates(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    updater: State<'_, UpdateManager>,
+    channel: Option<UpdateChannel>,
+) -> CommandResult<UpdateCheckResponse> {
+    let current_version = app.package_info().version.to_string();
+    let update_settings = state.settings.read().await.update.clone();
+    let effective_channel = channel.unwrap_or(update_settings.channel);
+    Ok(updater
+        .check_for_updates(
+            &current_version,
+            effective_channel,
+            update_settings.api_base_url.as_deref(),
+            update_settings.skipped_version.as_deref(),
+        )
+        .await)
+}
+
+#[tauri::command]
+pub async fn download_update(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    updater: State<'_, UpdateManager>,
+    channel: Option<UpdateChannel>,
+    version: Option<String>,
+) -> CommandResult<UpdateDownloadResult> {
+    let effective_channel = channel.unwrap_or(state.settings.read().await.update.channel);
+    let app_handle = app.clone();
+    Ok(updater
+        .download_current_update(
+            Some(effective_channel),
+            version.as_deref(),
+            move |progress| {
+                let _ = app_handle.emit(UPDATE_PROGRESS_EVENT, progress);
+            },
+        )
+        .await)
+}
+
+#[tauri::command]
+pub fn cancel_update_download(updater: State<'_, UpdateManager>) -> CommandResult<()> {
+    updater.cancel_download().map_err(display_error)
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub async fn install_downloaded_update(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    updater: State<'_, UpdateManager>,
+    channel: Option<UpdateChannel>,
+    version: Option<String>,
+    sha256: Option<String>,
+    installer_type: Option<crate::updater::client::InstallerType>,
+    file_size: Option<u64>,
+) -> CommandResult<UpdateInstallResult> {
+    // Exclusive handoff freeze guard prevents concurrent checks, downloads, channel switches,
+    // cancellations, or duplicate installs. Remains permanently frozen once exit is committed.
+    #[cfg(windows)]
+    let mut install_guard = updater.begin_install_handoff().map_err(display_error)?;
+    #[cfg(not(windows))]
+    let _install_guard = updater.begin_install_handoff().map_err(display_error)?;
+
+    // Phase 1 (Pre-flight, app fully running): verify full 6-tuple
+    // (channel, version, sha256, downloadUrl, installerType, fileSize) binding.
+    let current_channel = state.settings.read().await.update.channel;
+    if let Some(requested_channel) = channel
+        && requested_channel != current_channel
+    {
+        return Err("更新渠道已切换，旧渠道的安装包已失效，请重新检查更新。".to_string());
+    }
+    let pkg = updater
+        .verified_package_matching(
+            current_channel,
+            version.as_deref(),
+            sha256.as_deref(),
+            installer_type,
+            file_size,
+        )
+        .map_err(display_error)?;
+
+    if !cfg!(windows)
+        || matches!(
+            pkg.installer_type,
+            crate::updater::client::InstallerType::Zip | crate::updater::client::InstallerType::Dmg
+        )
+    {
+        reverify_staged_package(&pkg).map_err(display_error)?;
+        let url = updater
+            .resolve_manual_download_url(None)
+            .map_err(display_error)?;
+        app.opener()
+            .open_url(url, None::<String>)
+            .map_err(display_error)?;
+        return Ok(UpdateInstallResult {
+            action: "open_browser".to_string(),
+            used_elevation: false,
+            should_exit: false,
+            message: "已在浏览器中打开下载页面，请手动完成安装。".to_string(),
+        });
+    }
+
+    // MSI packages safely degrade to verified manual installation without spawning msiexec
+    // or shutting down the running app (eliminates msiexec unlock-to-open TOCTOU).
+    if pkg.installer_type == crate::updater::client::InstallerType::Msi {
+        return prepare_manual_msi_install(&pkg).map_err(display_error);
+    }
+
+    #[cfg(not(windows))]
+    {
+        unreachable!("non-Windows handled in Phase 1")
+    }
+
+    #[cfg(windows)]
+    {
+        // Pre-flight portable install BEFORE stopping any runtime:
+        // if target directory is protected (e.g. Program Files), intercept cleanly without UAC or shutdown.
+        let prepared_portable = if pkg.installer_type
+            == crate::updater::client::InstallerType::PortableExe
+        {
+            let current_exe =
+                std::env::current_exe().map_err(|_| "无法确定当前程序路径。".to_string())?;
+            match prepare_portable_install(&pkg, &current_exe).map_err(display_error)? {
+                PortablePreflight::ProtectedDirectory => {
+                    return Ok(UpdateInstallResult {
+                        action: "protected_directory".to_string(),
+                        used_elevation: false,
+                        should_exit: false,
+                        message: "当前程序位于系统受保护目录，无法原地静默覆盖。已保留校验通过的新版程序，请打开所在文件夹手动替换。".to_string(),
+                    });
+                }
+                PortablePreflight::Ready(prepared) => Some(prepared),
+            }
+        } else {
+            reverify_staged_package(&pkg).map_err(display_error)?;
+            None
+        };
+
+        // Clear skipped version while storage is still open (best effort).
+        {
+            let mut live = state.settings.write().await;
+            if live.update.skipped_version.is_some() {
+                let mut updated = live.clone();
+                updated.update.skipped_version = None;
+                if state.storage.save_settings(&updated).is_ok() {
+                    *live = updated;
+                }
+            }
+        }
+
+        // Phase 2 (Recoverable drain): stop background writers and wait for SQLite pool + WAL checkpoint.
+        if let Err(error) = state
+            .prepare_shutdown_for_update(std::time::Duration::from_secs(5))
+            .await
+        {
+            if let Some(prepared) = &prepared_portable {
+                prepared.cleanup_staging();
+            }
+            return Err(display_error(error));
+        }
+
+        // Phase 3 (Launch): pure-Rust helper bidirectional pipe handshake (portable) or native NSIS.
+        // On ANY failure, restore full runtimes + DB pool and DO NOT exit.
+        let launch_result = if let Some(prepared) = &prepared_portable {
+            crate::updater::installer::launch_prepared_portable_helper(prepared, std::process::id())
+        } else {
+            crate::updater::installer::launch_native_installer(&pkg)
+        };
+
+        let result = match launch_result {
+            Ok(res) => res,
+            Err(error) => {
+                if let Some(prepared) = &prepared_portable {
+                    prepared.cleanup_staging();
+                }
+                state.recover_after_failed_shutdown().await;
+                return Err(display_error(error));
+            }
+        };
+
+        if result.should_exit {
+            // Keep updater permanently frozen until process actually exits (never unlock during 250ms delay).
+            install_guard.commit_until_exit();
+            let app_handle = app.clone();
+            tauri::async_runtime::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                app_handle.exit(0);
+            });
+        } else {
+            state.recover_after_failed_shutdown().await;
+        }
+        Ok(result)
+    }
+}
+
+#[tauri::command]
+pub fn open_verified_update_folder(
+    app: AppHandle,
+    updater: State<'_, UpdateManager>,
+) -> CommandResult<()> {
+    let dir = updater.verified_package_dir().map_err(display_error)?;
+    app.opener()
+        .open_path(dir.to_string_lossy().into_owned(), None::<String>)
+        .map_err(|_| "无法打开安装包所在文件夹，请手动前往下载页获取。".to_string())
+}
+
+#[tauri::command]
+pub async fn set_update_channel(
+    state: State<'_, AppState>,
+    updater: State<'_, UpdateManager>,
+    channel: UpdateChannel,
+) -> CommandResult<UpdateSettings> {
+    updater.ensure_not_install_frozen().map_err(display_error)?;
+    let mut live = state.settings.write().await;
+    let mut updated = live.clone();
+    updated.update.channel = channel;
+    updater
+        .invalidate_for_channel(channel)
+        .map_err(display_error)?;
+    state
+        .storage
+        .save_settings(&updated)
+        .map_err(display_error)?;
+    *live = updated.clone();
+    Ok(updated.update)
+}
+
+#[tauri::command]
+pub async fn skip_update_version(
+    state: State<'_, AppState>,
+    version: Option<String>,
+) -> CommandResult<UpdateSettings> {
+    let normalized = version
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(str::to_string);
+    let mut live = state.settings.write().await;
+    let mut updated = live.clone();
+    updated.update.skipped_version = normalized;
+    state
+        .storage
+        .save_settings(&updated)
+        .map_err(display_error)?;
+    *live = updated.clone();
+    Ok(updated.update)
+}
+
+#[tauri::command]
+pub fn open_update_download_page(
+    app: AppHandle,
+    updater: State<'_, UpdateManager>,
+    url: Option<String>,
+) -> CommandResult<()> {
+    let target = updater
+        .resolve_manual_download_url(url.as_deref())
+        .map_err(display_error)?;
+    app.opener()
+        .open_url(target, None::<String>)
         .map_err(display_error)
 }
 

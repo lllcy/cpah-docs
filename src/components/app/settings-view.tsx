@@ -1,6 +1,6 @@
 import { t, translate } from "@/i18n";
 import { useEffect, useState } from "react";
-import { Bot, ExternalLink, KeyRound, Laptop, LoaderCircle, Moon, PlugZap, ShieldCheck, Sun } from "lucide-react";
+import { ArrowDownToLine, Bot, ExternalLink, KeyRound, Laptop, LoaderCircle, Moon, PlugZap, RefreshCw, ShieldCheck, Sun } from "lucide-react";
 
 import type { ThemeMode } from "@/app-model";
 import { Button } from "@/components/ui/button";
@@ -9,7 +9,8 @@ import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip
 import { cn } from "@/lib/utils";
 import { setLanguagePreference, type LanguagePreference } from "@/i18n";
 import { useLanguage } from "@/i18n-react";
-import type { AgentSettings, ClassificationModelType } from "@/types";
+import type { AgentSettings, ClassificationModelType, UpdateChannel, UpdateCheckResponse } from "@/types";
+import { resolveSettingsUpdateState } from "@/update-model";
 
 const modelOptions = [
   {
@@ -40,9 +41,16 @@ type SettingsViewProps = {
   agent: AgentSettings;
   onSaveAgent: (value: { modelType: ClassificationModelType; baseUrl: string; model: string; apiKey: string; concurrency: number }) => Promise<void>;
   onTestAgent: (value: { modelType: ClassificationModelType; baseUrl: string; model: string; apiKey: string }) => Promise<void>;
+  updateChannel: UpdateChannel;
+  checkingUpdate: boolean;
+  updateCheckResult: UpdateCheckResponse | null;
+  onUpdateChannelChange: (channel: UpdateChannel) => void;
+  onCheckForUpdates: () => void;
+  onOpenUpdateDialog: () => void;
+  onOpenManualDownload: () => void;
 };
 
-export function SettingsView({ appVersion, theme, onThemeChange, mineruConfigured, mineruBaseUrl, token, onTokenChange, savingToken, onSaveToken, onOpenMineruTokenPage, agent, onSaveAgent, onTestAgent }: SettingsViewProps) {
+export function SettingsView({ appVersion, theme, onThemeChange, mineruConfigured, mineruBaseUrl, token, onTokenChange, savingToken, onSaveToken, onOpenMineruTokenPage, agent, onSaveAgent, onTestAgent, updateChannel, checkingUpdate, updateCheckResult, onUpdateChannelChange, onCheckForUpdates, onOpenUpdateDialog, onOpenManualDownload }: SettingsViewProps) {
   const { preference } = useLanguage();
   const [modelType, setModelType] = useState(agent.modelType);
   const [baseUrl, setBaseUrl] = useState(agent.baseUrl);
@@ -58,6 +66,7 @@ export function SettingsView({ appVersion, theme, onThemeChange, mineruConfigure
     setConcurrency(agent.concurrency);
   }, [agent.baseUrl, agent.concurrency, agent.model, agent.modelType]);
   const isDecision = modelType === "decision";
+  const updateDisplay = resolveSettingsUpdateState(updateCheckResult);
 
   async function saveAgent() {
     setSavingAgent(true);
@@ -199,6 +208,93 @@ export function SettingsView({ appVersion, theme, onThemeChange, mineruConfigure
                   <Icon className="size-3.5" />{label}
                 </button>
               ))}
+            </div>
+          </div>
+        </div>
+
+        <div className="border-b">
+          <div className="mx-auto grid max-w-[840px] grid-cols-[150px_minmax(0,1fr)] gap-5 px-5 py-4 max-[760px]:grid-cols-1 max-[900px]:px-4">
+            <div>
+              <div className="flex items-center gap-2">
+                <ArrowDownToLine className="size-3.5 text-muted-foreground" />
+                <h2 className="text-xs font-medium">{t("版本与更新")}</h2>
+              </div>
+              <p className="mt-1 text-[10px] text-muted-foreground">{t("自动检查软件新版本")}</p>
+            </div>
+            <div className="space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div>
+                  <div className="text-[10px] text-muted-foreground">{t("当前版本")}</div>
+                  <div className="mt-0.5 flex flex-wrap items-center gap-2">
+                    <span className="font-mono text-xs font-semibold">v{appVersion}</span>
+                    {updateDisplay.badgeKind === "truncated_uncertain" ? (
+                      <span className="rounded-full border border-amber-500/40 bg-amber-500/10 px-2 py-0.5 text-[10px] font-medium text-amber-800 dark:text-amber-200">
+                        {t("未能完整核对，请前往发布页确认")}
+                      </span>
+                    ) : updateDisplay.badgeKind === "available" && updateCheckResult?.latestRelease ? (
+                      <span className="rounded-full border border-primary/40 bg-primary/10 px-2 py-0.5 text-[10px] font-medium text-primary">
+                        {t("发现新版本 v{p0}", { p0: updateCheckResult.latestRelease.version })}
+                      </span>
+                    ) : updateDisplay.badgeKind === "up_to_date" ? (
+                      <span className="text-[10px] text-success">{t("当前已是最新版本")}</span>
+                    ) : null}
+                  </div>
+                </div>
+                <div className="flex items-center gap-2">
+                  {updateDisplay.showOpenReleasesButton && (
+                    <Button variant="outline" size="sm" onClick={onOpenManualDownload}>
+                      <ExternalLink />{t("打开发布页")}
+                    </Button>
+                  )}
+                  {updateDisplay.badgeKind === "available" && (
+                    <Button size="sm" onClick={onOpenUpdateDialog}>
+                      <ArrowDownToLine />{t("查看更新")}
+                    </Button>
+                  )}
+                  <Button variant="outline" size="sm" disabled={checkingUpdate} onClick={onCheckForUpdates}>
+                    {checkingUpdate ? <LoaderCircle className="animate-spin" /> : <RefreshCw />}
+                    {checkingUpdate ? t("正在检查更新…") : t("检查更新")}
+                  </Button>
+                </div>
+              </div>
+
+              <div className="space-y-1.5">
+                <div className="text-[10px] text-muted-foreground">{t("更新渠道")}</div>
+                <div className="grid max-w-md grid-cols-2 gap-2">
+                  {([
+                    { value: "stable" as const, label: "正式版", desc: "稳定发布，推荐日常使用" },
+                    { value: "preview" as const, label: "预览版", desc: "提前体验新功能与改进" },
+                  ]).map((option) => (
+                    <button
+                      key={option.value}
+                      type="button"
+                      disabled={checkingUpdate}
+                      aria-pressed={updateChannel === option.value}
+                      onClick={() => onUpdateChannelChange(option.value)}
+                      className={cn(
+                        "flex flex-col items-start rounded-md border bg-background px-3 py-2 text-left outline-none transition hover:bg-accent focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50",
+                        updateChannel === option.value && "border-primary/55 bg-primary/5 ring-1 ring-primary/20",
+                      )}
+                    >
+                      <span className="text-[11px] font-medium">{translate(option.label)}</span>
+                      <span className="mt-0.5 text-[10px] leading-4 text-muted-foreground">{translate(option.desc)}</span>
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {updateDisplay.statusMessage && (
+                <p
+                  className={cn(
+                    "text-[10px] leading-4",
+                    updateDisplay.badgeKind === "truncated_uncertain"
+                      ? "text-amber-800 dark:text-amber-200"
+                      : "text-muted-foreground",
+                  )}
+                >
+                  {translate(updateDisplay.statusMessage)}
+                </p>
+              )}
             </div>
           </div>
         </div>

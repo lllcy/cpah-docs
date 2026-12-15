@@ -85,6 +85,42 @@ impl Default for AgentSettings {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum UpdateChannel {
+    #[default]
+    Stable,
+    Preview,
+}
+
+impl UpdateChannel {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Stable => "stable",
+            Self::Preview => "preview",
+        }
+    }
+
+    pub fn parse_loose(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "stable" => Some(Self::Stable),
+            "preview" => Some(Self::Preview),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateSettings {
+    #[serde(default)]
+    pub channel: UpdateChannel,
+    #[serde(default)]
+    pub skipped_version: Option<String>,
+    #[serde(default)]
+    pub api_base_url: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppSettings {
@@ -104,6 +140,8 @@ pub struct AppSettings {
     pub enabled_extensions: Vec<String>,
     #[serde(default)]
     pub agent: AgentSettings,
+    #[serde(default)]
+    pub update: UpdateSettings,
 }
 
 impl Default for AppSettings {
@@ -119,6 +157,7 @@ impl Default for AppSettings {
             mineru_configured: false,
             enabled_extensions: default_enabled_extensions(),
             agent: AgentSettings::default(),
+            update: UpdateSettings::default(),
         }
     }
 }

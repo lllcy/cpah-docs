@@ -1,6 +1,7 @@
 import { t, translate } from "./i18n.ts";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import { getVersion } from "@tauri-apps/api/app";
 import { open } from "@tauri-apps/plugin-dialog";
 import { AlertCircle, Check, X } from "lucide-react";
@@ -35,11 +36,18 @@ import { OverviewView } from "@/components/app/overview-view";
 import { SettingsView } from "@/components/app/settings-view";
 import { TaskWorkspace } from "@/components/app/task-workspace";
 import { TagTasksView } from "@/components/app/tag-tasks-view";
+import { UpdateDialog } from "@/components/app/update-dialog";
 import { IconAction } from "@/components/app/icon-action";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { cn } from "@/lib/utils";
 import { useLanguage } from "@/i18n-react";
-import type { AppSettings, ClassificationModelType, Dashboard, FileAction, FileEntry, HealthReport, TagJobRecord, TaggingConfig, TaggingImpact, TaskRecord, WatchProfile } from "./types";
+import {
+  TRUNCATED_UNCERTAIN_MESSAGE_KEY,
+  createUpdateCheckCoordinator,
+  isTruncatedUncertainResult,
+  shouldAutoPromptUpdate,
+} from "@/update-model";
+import type { AppSettings, ClassificationModelType, Dashboard, DownloadProgressEvent, FileAction, FileEntry, HealthReport, TagJobRecord, TaggingConfig, TaggingImpact, TaskRecord, UpdateChannel, UpdateCheckResponse, UpdateDownloadResult, UpdateInstallResult, UpdateSettings, WatchProfile } from "./types";
 
 export default function App() {
   const { locale } = useLanguage();
@@ -80,6 +88,22 @@ export default function App() {
   const [connectionFailed, setConnectionFailed] = useState(false);
   const [dismissedLoadError, setDismissedLoadError] = useState("");
   const [notice, setNotice] = useState<Notice | null>(null);
+  const [updateDialogOpen, setUpdateDialogOpen] = useState(false);
+  const [checkingUpdate, setCheckingUpdate] = useState(false);
+  const [downloadingUpdate, setDownloadingUpdate] = useState(false);
+  const [installingUpdate, setInstallingUpdate] = useState(false);
+  const [updateCheckResult, setUpdateCheckResult] = useState<UpdateCheckResponse | null>(null);
+  const [updateProgress, setUpdateProgress] = useState<DownloadProgressEvent | null>(null);
+  const [updateDownloadResult, setUpdateDownloadResult] = useState<UpdateDownloadResult | null>(null);
+  const [protectedDirNotice, setProtectedDirNotice] = useState("");
+  const [updateError, setUpdateError] = useState("");
+  const startupUpdateCheckedRef = useRef(false);
+  const updateCheckCoordinatorRef = useRef(createUpdateCheckCoordinator());
+  const updateDownloadSeqRef = useRef(0);
+  const activeDownloadOpIdRef = useRef<number | null>(null);
+  const downloadingUpdateRef = useRef(false);
+  const installingUpdateRef = useRef(false);
+  const updateDownloadReadyRef = useRef(false);
   const commandInputRef = useRef<HTMLInputElement>(null);
   const failedAutoSaveSignatureRef = useRef<string | null>(null);
   const savingSettingsRef = useRef(false);
@@ -169,6 +193,308 @@ export default function App() {
   useEffect(() => {
     if (!previewMode) void getVersion().then(setAppVersion).catch(() => {});
   }, []);
+
+  useEffect(() => {
+    if (previewMode) return;
+    let active = true;
+    let unlisten: (() => void) | undefined;
+    void listen<DownloadProgressEvent>("update-download-progress", (event) => {
+      if (!active || !downloadingUpdateRef.current) return;
+      const incomingOp = event.payload.operationId ?? null;
+      if (
+        activeDownloadOpIdRef.current !== null &&
+        incomingOp !== null &&
+        incomingOp < activeDownloadOpIdRef.current
+      ) {
+        return;
+      }
+      if (incomingOp !== null) {
+        activeDownloadOpIdRef.current = incomingOp;
+      }
+      setUpdateProgress(event.payload);
+    }).then((dispose) => {
+      if (active) unlisten = dispose;
+      else dispose();
+    }).catch(() => {});
+    return () => {
+      active = false;
+      unlisten?.();
+    };
+  }, []);
+
+  const updateChannel: UpdateChannel = settings.update?.channel ?? "stable";
+
+  const checkForUpdates = useCallback(async (options?: { silent?: boolean; channel?: UpdateChannel; openDialog?: boolean }) => {
+    const silent = options?.silent ?? false;
+    const requestedChannel = options?.channel ?? settingsRef.current.update?.channel ?? "stable";
+    const isUpdateBusy =
+      downloadingUpdateRef.current ||
+      installingUpdateRef.current ||
+      updateDownloadReadyRef.current;
+    const ticket = updateCheckCoordinatorRef.current.beginCheck({ silent, busy: isUpdateBusy });
+    if (!ticket) return;
+    if (!silent) {
+      setCheckingUpdate(true);
+      setUpdateError("");
+      setProtectedDirNotice("");
+      updateDownloadReadyRef.current = false;
+      setUpdateDownloadResult(null);
+      setUpdateProgress(null);
+      if (options?.openDialog) setUpdateDialogOpen(true);
+    }
+    try {
+      const result: UpdateCheckResponse = previewMode
+        ? {
+            status: "success",
+            sourceKind: "github_releases",
+            currentVersion: appVersion,
+            channel: requestedChannel,
+            isUpdateAvailable: false,
+            isMandatory: false,
+            belowMinSupported: false,
+            isSkipped: false,
+            supportsInAppInstall: true,
+            latestRelease: {
+              version: appVersion,
+              rawVersion: appVersion,
+              channel: requestedChannel,
+              releaseDate: new Date().toISOString().slice(0, 10),
+              releaseNotes: t("当前已是最新版本"),
+              mandatory: false,
+              installerType: "portable_exe",
+            },
+            includedReleases: [],
+            aggregatedReleaseNotes: "",
+            manualDownloadUrl: "https://github.com/lllcy/cpah-docs/releases",
+            errorMessage: null,
+            checkedAt: new Date().toISOString(),
+          }
+        : await invoke<UpdateCheckResponse>("check_for_updates", { channel: requestedChannel });
+      // Discard out-of-order check responses superseded by a newer check or channel switch.
+      if (!updateCheckCoordinatorRef.current.shouldApply(ticket)) return;
+      setUpdateCheckResult(result);
+      if (silent) {
+        if (shouldAutoPromptUpdate(result)) {
+          setUpdateDialogOpen(true);
+        }
+      } else if (isTruncatedUncertainResult(result)) {
+        const msg = result.errorMessage ?? TRUNCATED_UNCERTAIN_MESSAGE_KEY;
+        setUpdateError("");
+        if (!options?.openDialog) {
+          setNotice({ kind: "error", message: translate(msg) });
+        }
+      } else if (result.status === "success") {
+        if (result.isUpdateAvailable) {
+          setUpdateDialogOpen(true);
+        } else if (!options?.openDialog) {
+          setNotice({ kind: "success", message: t("当前已是最新版本") });
+        }
+      } else if (result.status === "no_releases") {
+        if (!options?.openDialog) {
+          setNotice({ kind: "success", message: t("当前渠道暂无可用发布版本。") });
+        }
+      } else if (result.errorMessage) {
+        setUpdateError(result.errorMessage);
+        if (!options?.openDialog) {
+          setNotice({ kind: "error", message: translate(result.errorMessage) });
+        }
+      }
+    } catch (error) {
+      if (!updateCheckCoordinatorRef.current.shouldApply(ticket)) return;
+      if (!silent) {
+        const message = errorMessage(error);
+        setUpdateError(message);
+        setNotice({ kind: "error", message });
+      }
+    } finally {
+      if (updateCheckCoordinatorRef.current.finishCheck(ticket)) {
+        setCheckingUpdate(false);
+      }
+    }
+  }, [appVersion]);
+
+  useEffect(() => {
+    if (previewMode || !settingsInitialized || startupUpdateCheckedRef.current) return;
+    const timer = window.setTimeout(() => {
+      if (startupUpdateCheckedRef.current) return;
+      startupUpdateCheckedRef.current = true;
+      void checkForUpdates({ silent: true });
+    }, 3000);
+    return () => window.clearTimeout(timer);
+  }, [settingsInitialized, checkForUpdates]);
+
+  async function changeUpdateChannel(nextChannel: UpdateChannel) {
+    if (nextChannel === updateChannel) return;
+    // Immediately invalidate any in-flight check, active download, or staged old-channel package.
+    updateCheckCoordinatorRef.current.invalidate();
+    updateDownloadSeqRef.current += 1;
+    activeDownloadOpIdRef.current = null;
+    downloadingUpdateRef.current = false;
+    updateDownloadReadyRef.current = false;
+    setCheckingUpdate(false);
+    setDownloadingUpdate(false);
+    setUpdateCheckResult(null);
+    setUpdateDownloadResult(null);
+    setUpdateProgress(null);
+    setProtectedDirNotice("");
+    setUpdateError("");
+    try {
+      const saved: UpdateSettings = previewMode
+        ? { ...(settings.update ?? { channel: "stable" }), channel: nextChannel }
+        : await invoke<UpdateSettings>("set_update_channel", { channel: nextChannel });
+      setSettings((current) => ({ ...current, update: saved }));
+      setPersistedSettings((current) => ({ ...current, update: saved }));
+      setNotice({
+        kind: "success",
+        message: t("更新渠道已切换为{p0}。", { p0: nextChannel === "stable" ? t("正式版") : t("预览版") }),
+      });
+      if (updateDialogOpen) {
+        await checkForUpdates({ silent: false, channel: nextChannel, openDialog: true });
+      }
+    } catch (error) {
+      setNotice({ kind: "error", message: errorMessage(error) });
+    }
+  }
+
+  async function startUpdateDownload() {
+    if (downloadingUpdateRef.current || installingUpdate) return;
+    const targetVersion = updateCheckResult?.latestRelease?.version ?? null;
+    const dlSeq = ++updateDownloadSeqRef.current;
+    activeDownloadOpIdRef.current = null;
+    downloadingUpdateRef.current = true;
+    updateDownloadReadyRef.current = false;
+    setDownloadingUpdate(true);
+    setUpdateError("");
+    setProtectedDirNotice("");
+    setUpdateDownloadResult(null);
+    setUpdateProgress({
+      phase: "downloading",
+      bytesReceived: 0,
+      totalBytes: updateCheckResult?.latestRelease?.fileSize ?? null,
+      percentage: null,
+      bytesPerSecond: 0,
+      usingFallback: false,
+    });
+    try {
+      const result = await invoke<UpdateDownloadResult>("download_update", {
+        channel: updateChannel,
+        version: targetVersion,
+      });
+      if (dlSeq !== updateDownloadSeqRef.current) return;
+      updateDownloadReadyRef.current = result.status === "succeeded";
+      setUpdateDownloadResult(result);
+      if (result.status === "failed") {
+        setUpdateError(result.errorMessage ?? t("下载或校验失败"));
+      } else if (result.status === "cancelled") {
+        setNotice({ kind: "success", message: t("已取消下载。") });
+      }
+    } catch (error) {
+      if (dlSeq !== updateDownloadSeqRef.current) return;
+      const message = errorMessage(error);
+      setUpdateError(message);
+    } finally {
+      if (dlSeq === updateDownloadSeqRef.current) {
+        downloadingUpdateRef.current = false;
+        setDownloadingUpdate(false);
+      }
+    }
+  }
+
+  async function cancelUpdateDownload() {
+    updateDownloadSeqRef.current += 1;
+    activeDownloadOpIdRef.current = null;
+    downloadingUpdateRef.current = false;
+    setDownloadingUpdate(false);
+    setUpdateProgress(null);
+    try {
+      if (!previewMode) await invoke("cancel_update_download");
+    } catch {
+      // Ignore cancellation race if download already finished.
+    }
+  }
+
+  async function installDownloadedUpdate() {
+    if (installingUpdate || installingUpdateRef.current) return;
+    const targetVersion = updateDownloadResult?.version ?? updateCheckResult?.latestRelease?.version ?? null;
+    const targetSha256 = updateDownloadResult?.verifiedSha256 ?? updateCheckResult?.latestRelease?.sha256 ?? null;
+    const targetInstallerType = updateDownloadResult?.installerType ?? updateCheckResult?.latestRelease?.installerType ?? null;
+    const targetFileSize = updateDownloadResult?.fileSize ?? updateCheckResult?.latestRelease?.fileSize ?? null;
+    installingUpdateRef.current = true;
+    setInstallingUpdate(true);
+    setUpdateError("");
+    setProtectedDirNotice("");
+    try {
+      const result = await invoke<UpdateInstallResult>("install_downloaded_update", {
+        channel: updateChannel,
+        version: targetVersion,
+        sha256: targetSha256,
+        installerType: targetInstallerType,
+        fileSize: targetFileSize,
+      });
+      if (result.action === "protected_directory" || result.action === "manual_msi_install") {
+        setProtectedDirNotice(result.message);
+        installingUpdateRef.current = false;
+        setInstallingUpdate(false);
+      } else if (result.action === "open_browser" || !result.shouldExit) {
+        if (result.action === "open_browser") {
+          setNotice({ kind: "success", message: t("已在浏览器中打开下载页面。") });
+        }
+        installingUpdateRef.current = false;
+        setInstallingUpdate(false);
+      }
+    } catch (error) {
+      setUpdateError(errorMessage(error));
+      installingUpdateRef.current = false;
+      setInstallingUpdate(false);
+    }
+  }
+
+  async function openVerifiedUpdateFolder() {
+    try {
+      if (!previewMode) await invoke("open_verified_update_folder");
+    } catch (error) {
+      setNotice({ kind: "error", message: errorMessage(error) });
+    }
+  }
+
+  async function skipUpdateVersion() {
+    const version = updateCheckResult?.latestRelease?.version;
+    if (!version) return;
+    try {
+      const saved: UpdateSettings = previewMode
+        ? { ...(settings.update ?? { channel: "stable" }), skippedVersion: version }
+        : await invoke<UpdateSettings>("skip_update_version", { version });
+      setSettings((current) => ({ ...current, update: saved }));
+      setPersistedSettings((current) => ({ ...current, update: saved }));
+      setUpdateCheckResult((current) => (current ? { ...current, isSkipped: true } : current));
+      setUpdateDialogOpen(false);
+      setNotice({ kind: "success", message: t("已跳过版本 v{p0}，之后将不再提醒此版本。", { p0: version }) });
+    } catch (error) {
+      setNotice({ kind: "error", message: errorMessage(error) });
+    }
+  }
+
+  async function openManualUpdateDownload() {
+    const targetUrl = updateCheckResult?.manualDownloadUrl ?? null;
+    try {
+      if (previewMode) {
+        window.open(targetUrl ?? "https://github.com/lllcy/cpah-docs/releases", "_blank", "noopener,noreferrer");
+      } else {
+        await invoke("open_update_download_page", { url: targetUrl });
+      }
+      setNotice({ kind: "success", message: t("已在浏览器中打开下载页面。") });
+    } catch (error) {
+      setNotice({ kind: "error", message: errorMessage(error) });
+    }
+  }
+
+  function closeUpdateDialog() {
+    if (installingUpdate) return;
+    if (downloadingUpdate) {
+      void cancelUpdateDownload();
+    }
+    setUpdateDialogOpen(false);
+  }
 
   const pollDelay = tasks.some((task) => activeStatuses.includes(task.status))
     || tagJobs.some((job) => job.status === "reading" || job.status === "writing")
@@ -818,6 +1144,13 @@ export default function App() {
       agent={settings.agent}
       onSaveAgent={saveAgent}
       onTestAgent={testAgent}
+      updateChannel={updateChannel}
+      checkingUpdate={checkingUpdate}
+      updateCheckResult={updateCheckResult}
+      onUpdateChannelChange={(channel) => void changeUpdateChannel(channel)}
+      onCheckForUpdates={() => void checkForUpdates({ silent: false, openDialog: true })}
+      onOpenUpdateDialog={() => setUpdateDialogOpen(true)}
+      onOpenManualDownload={() => void openManualUpdateDownload()}
     />
   ) : activeView === "tagging" ? (
     <TagTasksView
@@ -917,9 +1250,34 @@ export default function App() {
         onQueryChange={changeQuery}
         commandInputRef={commandInputRef}
         previewNativeBar={previewMode}
+        availableUpdateVersion={updateCheckResult?.isUpdateAvailable ? updateCheckResult.latestRelease?.version ?? null : null}
+        onOpenUpdateDialog={() => setUpdateDialogOpen(true)}
       >
         {viewContent}
       </AppShell>
+
+      <UpdateDialog
+        open={updateDialogOpen}
+        appVersion={appVersion}
+        channel={updateChannel}
+        checking={checkingUpdate}
+        downloading={downloadingUpdate}
+        installing={installingUpdate}
+        checkResult={updateCheckResult}
+        progress={updateProgress}
+        downloadResult={updateDownloadResult}
+        protectedDirNotice={protectedDirNotice}
+        errorText={updateError}
+        onClose={closeUpdateDialog}
+        onChannelChange={(channel) => void changeUpdateChannel(channel)}
+        onCheckNow={() => void checkForUpdates({ silent: false, openDialog: true })}
+        onStartDownload={() => void startUpdateDownload()}
+        onCancelDownload={() => void cancelUpdateDownload()}
+        onInstallAndRestart={() => void installDownloadedUpdate()}
+        onOpenVerifiedFolder={() => void openVerifiedUpdateFolder()}
+        onSkipVersion={() => void skipUpdateVersion()}
+        onOpenManualDownload={() => void openManualUpdateDownload()}
+      />
 
       {loadError && loadError !== dismissedLoadError && (
         <div role="alert" className="fixed bottom-4 left-1/2 z-50 flex w-[min(520px,calc(100vw-32px))] -translate-x-1/2 items-start gap-2 rounded-md border border-destructive/30 bg-card px-3 py-2 text-[11px] text-destructive shadow-lg">

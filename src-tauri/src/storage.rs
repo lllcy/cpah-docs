@@ -10,7 +10,8 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::ops::{Deref, DerefMut};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
 use uuid::Uuid;
 
 mod output_migration;
@@ -20,9 +21,17 @@ pub(crate) use source_rename::{OUTPUT_ALREADY_EXISTS, renamed_directory_path};
 
 const MAX_POOLED_CONNECTIONS: usize = 8;
 
+struct PoolState {
+    idle: Vec<Connection>,
+    active_count: usize,
+    closing: bool,
+}
+
+type SharedPool = Arc<(Mutex<PoolState>, Condvar)>;
+
 pub(crate) struct PooledConnection {
     connection: Option<Connection>,
-    pool: Arc<Mutex<Vec<Connection>>>,
+    pool: SharedPool,
 }
 
 impl Deref for PooledConnection {
@@ -41,12 +50,38 @@ impl DerefMut for PooledConnection {
 
 impl Drop for PooledConnection {
     fn drop(&mut self) {
-        if let Some(connection) = self.connection.take()
-            && connection.is_autocommit()
-            && let Ok(mut pool) = self.pool.lock()
-            && pool.len() < MAX_POOLED_CONNECTIONS
-        {
-            pool.push(connection);
+        let mut connection = self.connection.take();
+        let (lock, condvar) = &*self.pool;
+        let to_drop_before_notify = {
+            if let Ok(mut state) = lock.lock() {
+                if !state.closing
+                    && state.idle.len() < MAX_POOLED_CONNECTIONS
+                    && connection.as_ref().is_some_and(|conn| conn.is_autocommit())
+                    && let Some(conn) = connection.take()
+                {
+                    state.idle.push(conn);
+                    state.active_count = state.active_count.saturating_sub(1);
+                    if state.active_count == 0 {
+                        condvar.notify_all();
+                    }
+                    return;
+                }
+                connection
+            } else {
+                drop(connection);
+                return;
+            }
+        };
+
+        // Close/drop the underlying rusqlite::Connection handle FIRST before
+        // decrementing active_count and waking drain_and_close_pool waiters.
+        drop(to_drop_before_notify);
+
+        if let Ok(mut state) = lock.lock() {
+            state.active_count = state.active_count.saturating_sub(1);
+            if state.active_count == 0 {
+                condvar.notify_all();
+            }
         }
     }
 }
@@ -56,7 +91,7 @@ pub struct Storage {
     db_path: PathBuf,
     settings_path: PathBuf,
     settings_backup_path: PathBuf,
-    pool: Arc<Mutex<Vec<Connection>>>,
+    pool: SharedPool,
 }
 
 impl Storage {
@@ -67,29 +102,62 @@ impl Storage {
             db_path: data_dir.join("converter.db"),
             settings_path: data_dir.join("settings.json"),
             settings_backup_path: data_dir.join("settings.backup.json"),
-            pool: Arc::new(Mutex::new(Vec::new())),
+            pool: Arc::new((
+                Mutex::new(PoolState {
+                    idle: Vec::new(),
+                    active_count: 0,
+                    closing: false,
+                }),
+                Condvar::new(),
+            )),
         };
         storage.initialize_database()?;
         Ok(storage)
     }
 
     fn open(&self) -> Result<PooledConnection> {
-        if let Ok(mut pool) = self.pool.lock()
-            && let Some(connection) = pool.pop()
-        {
+        let (lock, condvar) = &*self.pool;
+        let reused = {
+            let mut state = lock
+                .lock()
+                .map_err(|_| anyhow::anyhow!("数据库连接池锁异常"))?;
+            if state.closing {
+                anyhow::bail!("数据库正在关闭，暂不允许新操作");
+            }
+            state.active_count += 1;
+            state.idle.pop()
+        };
+
+        if let Some(connection) = reused {
             return Ok(PooledConnection {
                 connection: Some(connection),
                 pool: self.pool.clone(),
             });
         }
-        let connection = Connection::open(&self.db_path)
-            .with_context(|| format!("无法打开任务数据库：{}", self.db_path.display()))?;
-        connection.busy_timeout(std::time::Duration::from_secs(5))?;
-        connection.execute_batch("PRAGMA foreign_keys=ON; PRAGMA synchronous=NORMAL;")?;
-        Ok(PooledConnection {
-            connection: Some(connection),
-            pool: self.pool.clone(),
-        })
+
+        let open_result = (|| -> Result<Connection> {
+            let connection = Connection::open(&self.db_path)
+                .with_context(|| format!("无法打开任务数据库：{}", self.db_path.display()))?;
+            connection.busy_timeout(Duration::from_secs(5))?;
+            connection.execute_batch("PRAGMA foreign_keys=ON; PRAGMA synchronous=NORMAL;")?;
+            Ok(connection)
+        })();
+
+        match open_result {
+            Ok(connection) => Ok(PooledConnection {
+                connection: Some(connection),
+                pool: self.pool.clone(),
+            }),
+            Err(error) => {
+                if let Ok(mut state) = lock.lock() {
+                    state.active_count = state.active_count.saturating_sub(1);
+                    if state.active_count == 0 {
+                        condvar.notify_all();
+                    }
+                }
+                Err(error)
+            }
+        }
     }
 
     pub fn check_database(&self) -> Result<()> {
@@ -108,6 +176,91 @@ impl Storage {
             .execute_batch("BEGIN IMMEDIATE; ROLLBACK;")
             .context("数据库写入检查失败")?;
         Ok(())
+    }
+
+    /// Seals the connection pool (blocking new borrows and dropping returned connections),
+    /// waits up to `timeout` for all active borrows to complete, and runs a WAL checkpoint.
+    /// If active connections do not finish before `timeout`, re-opens the pool and returns an error.
+    pub fn drain_and_close_pool(&self, timeout: Duration) -> Result<()> {
+        let (lock, condvar) = &*self.pool;
+        let deadline = Instant::now() + timeout;
+        let idle_to_drop = {
+            let mut state = lock
+                .lock()
+                .map_err(|_| anyhow::anyhow!("数据库连接池锁异常"))?;
+            state.closing = true;
+            std::mem::take(&mut state.idle)
+        };
+        drop(idle_to_drop);
+
+        let mut state = lock
+            .lock()
+            .map_err(|_| anyhow::anyhow!("数据库连接池锁异常"))?;
+        while state.active_count > 0 {
+            let now = Instant::now();
+            if now >= deadline {
+                state.closing = false;
+                condvar.notify_all();
+                anyhow::bail!("仍有数据库写入正在进行，等待超时，请稍后重试更新");
+            }
+            let remaining = deadline.saturating_duration_since(now);
+            let (guard, wait_res) = condvar
+                .wait_timeout(state, remaining)
+                .map_err(|_| anyhow::anyhow!("数据库连接池等待异常"))?;
+            state = guard;
+            if wait_res.timed_out() && state.active_count > 0 {
+                state.closing = false;
+                condvar.notify_all();
+                anyhow::bail!("仍有数据库写入正在进行，等待超时，请稍后重试更新");
+            }
+        }
+        drop(state);
+
+        let checkpoint_res: Result<(i64, i64, i64)> = (|| {
+            let connection = Connection::open(&self.db_path)
+                .map_err(|_| anyhow::anyhow!("无法打开任务数据库执行更新前检查，请稍后重试。"))?;
+            let checkpoint_timeout = timeout.min(Duration::from_secs(2));
+            connection
+                .busy_timeout(checkpoint_timeout)
+                .map_err(|_| anyhow::anyhow!("数据库更新前同步配置失败，请稍后重试。"))?;
+            let row = connection
+                .query_row("PRAGMA wal_checkpoint(TRUNCATE);", [], |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, i64>(1)?,
+                        row.get::<_, i64>(2)?,
+                    ))
+                })
+                .map_err(|_| anyhow::anyhow!("数据库事务日志刷盘失败，请稍后重试。"))?;
+            drop(connection);
+            Ok(row)
+        })();
+
+        match checkpoint_res {
+            Ok((0, _, _)) => Ok(()),
+            Ok((_busy, _, _)) => {
+                self.reopen_pool();
+                anyhow::bail!("仍有任务数据正在写入或占用，暂无法安全更新，请稍后重试。");
+            }
+            Err(error) => {
+                self.reopen_pool();
+                Err(error)
+            }
+        }
+    }
+
+    /// Re-opens a sealed connection pool after an aborted/failed update launch.
+    pub fn reopen_pool(&self) {
+        let (lock, condvar) = &*self.pool;
+        if let Ok(mut state) = lock.lock() {
+            state.closing = false;
+            condvar.notify_all();
+        }
+    }
+
+    /// Best-effort pool drain used during unconditional process exit (e.g. tray Quit).
+    pub fn close_pool(&self) {
+        let _ = self.drain_and_close_pool(Duration::from_secs(2));
     }
 
     pub fn check_settings_files(&self) -> Result<String> {
@@ -2185,5 +2338,71 @@ mod tests {
         let claimed0 = storage.get_mineru_part(&parts[0].id).unwrap().unwrap();
         assert_eq!(claimed0.mineru_batch_id.as_deref(), Some("batch-1"));
         assert_eq!(claimed0.mineru_data_id.as_deref(), Some("data-1"));
+    }
+
+    #[test]
+    fn pool_shutdown_blocks_new_borrows_drops_returned_connections_and_recovers_on_timeout() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = Storage::new(dir.path().to_path_buf()).unwrap();
+
+        // Hold an active borrowed connection so drain times out and automatically rolls back.
+        let held = storage.open().unwrap();
+        let err = storage
+            .drain_and_close_pool(Duration::from_millis(40))
+            .unwrap_err();
+        assert!(err.to_string().contains("超时"));
+        // Pool recovered cleanly and accepts new borrows again.
+        assert!(storage.open().is_ok());
+
+        // Now release held connection on a background thread while drain is waiting.
+        let storage_for_drain = storage.clone();
+        let drain_thread = std::thread::spawn(move || {
+            storage_for_drain.drain_and_close_pool(Duration::from_secs(2))
+        });
+        std::thread::sleep(Duration::from_millis(25));
+        // While closing, new borrows must fail immediately.
+        assert!(storage.open().is_err());
+        drop(held);
+        drain_thread.join().unwrap().unwrap();
+
+        // Returned connection must not have been placed back into idle pool while closing.
+        let (lock, _) = &*storage.pool;
+        let state = lock.lock().unwrap();
+        assert!(state.closing);
+        assert_eq!(state.active_count, 0);
+        assert!(state.idle.is_empty());
+        drop(state);
+
+        // Reopen restores normal pooling.
+        storage.reopen_pool();
+        assert!(storage.check_database().is_ok());
+
+        // External reader holding a WAL read snapshot while new WAL frames exist must cause
+        // wal_checkpoint(TRUNCATE) to report busy != 0 and roll back pool closure cleanly!
+        let external = Connection::open(&storage.db_path).unwrap();
+        external
+            .execute_batch("BEGIN DEFERRED; SELECT COUNT(*) FROM tasks;")
+            .unwrap();
+        // Write a new frame to WAL after external took its read snapshot so TRUNCATE is blocked.
+        {
+            let writer = storage.open().unwrap();
+            writer
+                .execute_batch(
+                    "CREATE TABLE IF NOT EXISTS _wal_busy_probe (id INTEGER); \
+                     INSERT INTO _wal_busy_probe (id) VALUES (1);",
+                )
+                .unwrap();
+        }
+
+        let busy_err = storage
+            .drain_and_close_pool(Duration::from_millis(200))
+            .unwrap_err();
+        assert!(
+            busy_err.to_string().contains("写入或占用") || busy_err.to_string().contains("刷盘"),
+            "unexpected checkpoint error: {busy_err}"
+        );
+        // Pool must be automatically reopened after busy checkpoint failure.
+        assert!(storage.check_database().is_ok());
+        drop(external);
     }
 }

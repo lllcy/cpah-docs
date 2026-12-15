@@ -31,6 +31,8 @@ settings.json
 *.key
 *.pem
 debug-ai*.json
+scripts/*.local.ps1
+scripts/.release-publish.local.json
 
 # Logs
 *.log

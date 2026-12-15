@@ -21,20 +21,29 @@ mod state;
 mod storage;
 mod tag_runtime;
 mod tagging;
+mod updater;
 
 use commands::{
-    apply_tagging_config, classify_profile_file, convert_profile_file, get_dashboard,
-    get_diagnostic_report, get_project_license, get_tag_jobs, get_third_party_licenses,
-    list_profile_files, open_managed_path, open_mineru_token_page, preview_tagging_change,
-    remove_profile, rescan_all_profiles, retry_failed_tasks, retry_tag_job, retry_tag_jobs,
-    retry_task, run_health_check, save_agent_settings, save_settings, search_profile_files,
-    set_classification_paused, set_mineru_token, set_monitoring_paused, set_paused,
-    set_ui_language, test_agent_connection,
+    apply_tagging_config, cancel_update_download, check_for_updates, classify_profile_file,
+    convert_profile_file, download_update, get_dashboard, get_diagnostic_report,
+    get_project_license, get_tag_jobs, get_third_party_licenses, install_downloaded_update,
+    list_profile_files, open_managed_path, open_mineru_token_page, open_update_download_page,
+    open_verified_update_folder, preview_tagging_change, remove_profile, rescan_all_profiles,
+    retry_failed_tasks, retry_tag_job, retry_tag_jobs, retry_task, run_health_check,
+    save_agent_settings, save_settings, search_profile_files, set_classification_paused,
+    set_mineru_token, set_monitoring_paused, set_paused, set_ui_language, set_update_channel,
+    skip_update_version, test_agent_connection,
 };
 use state::AppState;
 use tauri::Manager;
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{TrayIconBuilder, TrayIconEvent};
+use updater::UpdateManager;
+
+#[cfg(windows)]
+pub fn maybe_run_portable_updater_helper() -> Option<i32> {
+    updater::installer::maybe_run_portable_updater_helper()
+}
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
@@ -59,6 +68,7 @@ pub fn run() {
             tag_runtime::start(state.clone())?;
             index_runtime::start(state.clone())?;
             app.manage(state);
+            app.manage(UpdateManager::new());
 
             let show = MenuItem::with_id(
                 app,
@@ -104,6 +114,11 @@ pub fn run() {
                 tray = tray.icon(icon);
             }
             tray.build(app)?;
+            #[cfg(windows)]
+            {
+                updater::installer::signal_new_app_ready_if_requested();
+                let _ = updater::installer::consume_pending_helper_statuses();
+            }
             Ok(())
         })
         .on_window_event(|window, event| {
@@ -140,7 +155,15 @@ pub fn run() {
             apply_tagging_config,
             get_tag_jobs,
             retry_tag_job,
-            retry_tag_jobs
+            retry_tag_jobs,
+            check_for_updates,
+            download_update,
+            cancel_update_download,
+            install_downloaded_update,
+            set_update_channel,
+            skip_update_version,
+            open_update_download_page,
+            open_verified_update_folder
         ])
         .run(tauri::generate_context!())
         .expect("error while running CPAH Docs");

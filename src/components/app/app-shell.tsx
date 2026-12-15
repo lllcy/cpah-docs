@@ -1,6 +1,7 @@
 import { getLocale, t, translate } from "@/i18n";
 import { useState, type RefObject, type ReactNode } from "react";
 import {
+  ArrowDownToLine,
   BookOpenText,
   CircleHelp,
   Folders,
@@ -48,6 +49,8 @@ type AppShellProps = {
   onQueryChange: (value: string) => void;
   commandInputRef: RefObject<HTMLInputElement | null>;
   previewNativeBar: boolean;
+  availableUpdateVersion?: string | null;
+  onOpenUpdateDialog?: () => void;
   children: ReactNode;
 };
 
@@ -70,6 +73,8 @@ export function AppShell({
   onQueryChange,
   commandInputRef,
   previewNativeBar,
+  availableUpdateVersion,
+  onOpenUpdateDialog,
   children,
 }: AppShellProps) {
   const [sidebarCollapsed, setSidebarCollapsed] = useState(() => {
@@ -134,6 +139,17 @@ export function AppShell({
             <span className={cn("size-1.5 shrink-0 rounded-full", loadError ? "bg-destructive" : monitoringPaused || enabledDirectories === 0 ? "bg-muted-foreground" : "bg-success", !monitoringPaused && enabledDirectories > 0 && !loadError && "status-pulse")} />
             <span className="truncate max-[900px]:hidden">{stateLabel}</span>
           </div>}
+          {availableUpdateVersion && onOpenUpdateDialog && (
+            <button
+              type="button"
+              onClick={onOpenUpdateDialog}
+              aria-label={t("有可用更新：v{p0}", { p0: availableUpdateVersion })}
+              className="inline-flex h-6 shrink-0 items-center gap-1 rounded-full border border-primary/40 bg-primary/10 px-2 text-[10px] font-medium text-primary outline-none transition hover:bg-primary/15 focus-visible:ring-2 focus-visible:ring-ring"
+            >
+              <ArrowDownToLine className="size-3" />
+              <span className="max-[900px]:hidden">v{availableUpdateVersion}</span>
+            </button>
+          )}
           <IconAction label={t("刷新状态")} size="icon-sm" disabled={refreshing} onClick={onRefresh}>
             <RefreshCw className={cn("size-3.5", refreshing && "animate-spin")} />
           </IconAction>
