@@ -77,7 +77,7 @@ export default function App() {
   const [rescanning, setRescanning] = useState(false);
   const [retryingFailed, setRetryingFailed] = useState(false);
   const [healthReport, setHealthReport] = useState<HealthReport | null>(null);
-  const [appVersion, setAppVersion] = useState("1.5.5");
+  const [appVersion, setAppVersion] = useState("1.5.6");
   const [checkingHealth, setCheckingHealth] = useState(false);
   const [copyingDiagnostics, setCopyingDiagnostics] = useState(false);
   const [pausing, setPausing] = useState(false);

@@ -6,6 +6,14 @@
 
 ## [未发布]
 
+## [1.5.6] - 2026-12-15
+
+### 新增
+
+- 内置软件自动更新引擎：支持正式版与预览版渠道切换、启动自动检查、设置页手动检查更新，以及双语更新弹窗（聚合跨版本更新日志、实时下载进度与跳过/手动下载入口）。
+- 内置安装包完整性校验与安全的 Windows 便携版替换重启流程，新版本启动异常时自动回滚恢复旧版；macOS 端及受保护目录提供清晰引导与兜底方案。
+- 新增本地发布清单生成脚本（`scripts/Generate-ReleaseManifest.ps1`）与自动更新说明文档（`docs/auto-update.md`）。
+
 ## [1.5.5] - 2026-12-11
 
 ### 改进与优化
@@ -136,3 +144,6 @@
 [1.2.0]: https://github.com/lllcy/cpah-docs/releases/tag/v1.2.0
 [1.3.0]: https://github.com/lllcy/cpah-docs/releases/tag/v1.3.0
 [1.4.0]: https://github.com/lllcy/cpah-docs/releases/tag/v1.4.0
+[1.5.4]: https://github.com/lllcy/cpah-docs/releases/tag/v1.5.4
+[1.5.5]: https://github.com/lllcy/cpah-docs/releases/tag/v1.5.5
+[1.5.6]: https://github.com/lllcy/cpah-docs/releases/tag/v1.5.6

@@ -6,6 +6,14 @@ Notable changes are recorded here. Versions follow [Semantic Versioning](https:/
 
 ## [Unreleased]
 
+## [1.5.6] - 2026-12-15
+
+### Added
+
+- Built-in auto-update engine with Stable and Preview channels, automatic startup checks, manual checks in Settings, and a bilingual update dialog displaying aggregated release notes, real-time download progress, and skip/fallback actions.
+- In-app SHA-256 package verification and safe Windows portable replacement with automatic rollback on failed startup, plus graceful browser fallback on macOS and protected-folder guidance.
+- Local release manifest generator script (`scripts/Generate-ReleaseManifest.ps1`) and architecture documentation (`docs/auto-update.md`).
+
 ## [1.5.5] - 2026-12-11
 
 ### Changed and improved
@@ -135,3 +143,6 @@ Notable changes are recorded here. Versions follow [Semantic Versioning](https:/
 [1.2.0]: https://github.com/lllcy/cpah-docs/releases/tag/v1.2.0
 [1.3.0]: https://github.com/lllcy/cpah-docs/releases/tag/v1.3.0
 [1.4.0]: https://github.com/lllcy/cpah-docs/releases/tag/v1.4.0
+[1.5.4]: https://github.com/lllcy/cpah-docs/releases/tag/v1.5.4
+[1.5.5]: https://github.com/lllcy/cpah-docs/releases/tag/v1.5.5
+[1.5.6]: https://github.com/lllcy/cpah-docs/releases/tag/v1.5.6
